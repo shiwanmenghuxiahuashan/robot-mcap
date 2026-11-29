@@ -57,6 +57,40 @@
 
 任何一条是硬需求，保留核心并收窄定位。三条都不是，迁移到 rosbag2，把契约能力做成后处理。
 
+## rosbag2 storage plugin 作为后端
+
+结论是可行，但架构上不建议。技术上没有硬阻塞，代价是核心从“无 ROS 依赖”变成“有一个 ROS 后端”，还要新增一层存储抽象。
+
+### 要做的改造
+
+1. 它不是我们 `PluginRuntime` 的 `IPlugin`。它实现的是 `rosbag2_storage::ReadWriteInterface`，生命周期是 `open`、`create_topic`、`write`、`close`，不是 `describe`、`apply`、`activate`。要用我们的 runtime 托管，还要再写一个包装插件。
+2. 在核心抽一个 `StorageBackend` 接口。现在 `Recorder` 直接持有 `McapFile`，没有虚接口，写入路径是固定的。
+3. 写一个 `Rosbag2StorageBackend`，包装 `StorageInterface` 和 pluginlib。要映射 `ChannelSpec` 到 `TopicMetadata` 加 `MessageDefinition`，`MessageView` 或 `OwnedMessage` 到 `SerializedBagMessage`。
+4. 处理生命周期差异。我们的 `SessionArtifacts` 管 `.partial`、rename 和 manifest；rosbag2 的 storage plugin 期望一个 bag URI，文件命名和 `metadata.yaml` 由 rosbag2 的 writer 层管理。两边对“谁拥有文件”的假设不同。
+5. 把 ROS 依赖限制在可选后端里。非 ROS 构建仍然用 `McapFile`，于是维护两套后端、两套行为和两套测试矩阵。
+
+### 会丢什么
+
+- `SerializedBagMessage` 只有 `recv_timestamp`、`send_timestamp`、`topic_name` 和 `serialized_data`。没有 sequence，也没有 `SourceClock`。契约要求“有原生序号就保存”，这条会退化成 0。
+- `SessionArtifacts` 的发布顺序和 durability 语义不再完全由我们控制。
+- 核心的 ROS 无关性和单后端简单性没了。
+
+### 能得到什么
+
+- rosbag2 的 MCAP profile、Channel QoS、类型哈希、嵌入式元数据和压缩、分卷。
+- 但前四项不需要引入整个 storage plugin。给 `McapFile` 补两个字段就够：
+  - `FileOptions.profile`
+  - `ChannelSpec.metadata`，用来放 `offered_qos_profiles` 和 `topic_type_hash`
+  ROS 适配层填这些值。这是调研文档 P0 的最小改动。
+
+### 判断
+
+- 要 ROS 2 元数据完整，改 `McapFile`，不要接 rosbag2 的 storage plugin。
+- 要让 `ros2 bag record` 用我们的写入器，反过来做 storage plugin，那是另一个方向。
+- 要复用 rosbag2 的存储代码作为核心后端，收益不抵代价。
+
+最小改动是补 profile 和 channel metadata 两个字段，不是引入一层后端抽象。rosbag2 的存储插件是 ROS 边界，应该待在适配层，不该进核心。
+
 ## 依据
 
 - [benchmark 报告](../docs/reports/2026-11-29-benchmark.md)
