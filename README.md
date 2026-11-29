@@ -3,7 +3,10 @@
 Independent C++17 MCAP recording core. The library provides a single-file indexed
 MCAP writer and a session recorder with a bounded asynchronous queue, copy/ownership
 submission paths, and a shared stop result. See the [session contract](docs/contracts/session-v1.md)
-for the on-disk format.
+for the on-disk format. Module layout and dependency rules are in
+[docs/architecture/module-layout.md](docs/architecture/module-layout.md). Validation coverage is in
+[docs/validation/v1.md](docs/validation/v1.md), and performance baselines are in
+[benchmarks/README.md](benchmarks/README.md).
 
 ## Build and test
 
@@ -28,12 +31,14 @@ options.session_id = "demo-001";
 options.queue_byte_limit = 64ULL * 1024 * 1024;
 
 robot_mcap::Recorder recorder(options);
-if (!recorder.start().ok()) {
+if (auto status = recorder.start(); !status.ok()) {
   return 1;
 }
 
 robot_mcap::ChannelId channel = 0;
-if (!recorder.register_channel({"/sensor/raw", "raw", std::nullopt}, channel).ok()) {
+if (auto status = recorder.register_channel(
+        {"/sensor/raw", "raw", std::nullopt}, channel);
+    !status.ok()) {
   return 1;
 }
 
@@ -79,8 +84,10 @@ robot_mcap::PluginRuntime runtime;
 runtime.bind_host_service<robot_mcap::IRecordingSink>(sink, "IRecordingSink");
 runtime.add_plugin_factory("recording_flow",
                            robot_mcap::recording_flow_factory(flow));
-runtime.add_plugin_factory("ros2_source", ros2_source_factory);
-runtime.start({"ros2_source", "recording_flow"});
+// Host-built source plugin. The ROS 2 adapter is a native module; load it with
+// runtime.load_plugin_module(path) instead.
+runtime.add_plugin_factory("source", source_factory);
+runtime.start({"source", "recording_flow"});
 // ... record ...
 runtime.stop();
 ```
@@ -159,6 +166,8 @@ The CTest suite covers:
   registration/closure, sink startup failure, source-before-flow ordering, a final
   message submitted during finalize, core-only recording through the flow, and native
   module load/lifetime/two-instance isolation.
+- `record_replay`: core-only record, read-back, replay and plugin assembly with a
+  deterministic mock source; no ROS dependency.
 - `ros2_record_replay` (Jazzy builds only): schema dependency expansion, missing
   required topic, late and unselected topics, type conflict diagnostics, default and
   best-effort QoS, metadata generation failure, and real `ros2 bag info`/`play` with
@@ -178,6 +187,20 @@ setarch $(uname -m) -R ./build/tsan/recorder_lifecycle_test "$PWD/build/tsan" \
 `setarch -R` works around the WSL kernel's memory layout for ThreadSanitizer.
 AddressSanitizer/UBSan builds use the same pattern with
 `-fsanitize=address,undefined`.
+
+## Benchmark
+
+The core benchmark is a separate target and is not part of CTest. Build it in Release; numbers from other configurations do not enter the baseline:
+
+```sh
+cmake -S . -B build/bench -DBUILD_TESTING=ON \
+  -DROBOT_MCAP_BUILD_BENCHMARKS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/bench
+./build/bench/robot_mcap_core_bench build/bench/bench-out
+```
+
+Scenarios, metric definitions, and the measured baseline are in
+[benchmarks/README.md](benchmarks/README.md).
 
 ## Platform notes
 

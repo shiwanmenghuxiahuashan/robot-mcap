@@ -1,6 +1,8 @@
 #include "robot_mcap/io.hpp"
 #include "robot_mcap/recorder.hpp"
 
+#include "support/session_reader.hpp"
+
 #include <mcap/reader.hpp>
 #include <mcap/types.hpp>
 
@@ -47,6 +49,8 @@ using robot_mcap::Status;
 using robot_mcap::StopReason;
 using robot_mcap::SubmitError;
 using robot_mcap::SubmitResult;
+using robot_mcap_test::RecordedMessage;
+using robot_mcap_test::read_messages;
 
 #define CHECK(condition)                                                                  \
   do {                                                                                    \
@@ -472,47 +476,6 @@ private:
 };
 
 Json parse_json(std::string_view text) { return JsonParser(text).parse(); }
-
-struct RecordedMessage {
-  std::string topic;
-  std::string encoding;
-  std::string schema_name;
-  std::uint64_t log_time = 0;
-  std::uint64_t publish_time = 0;
-  std::uint32_t sequence = 0;
-  std::vector<std::byte> data;
-};
-
-std::vector<RecordedMessage> read_messages(const std::filesystem::path& path) {
-  mcap::McapReader reader;
-  const auto opened = reader.open(path.string());
-  if (!opened.ok()) {
-    throw std::runtime_error("reader open failed: " + opened.message);
-  }
-  std::vector<RecordedMessage> messages;
-  auto view = reader.readMessages();
-  for (auto iterator = view.begin(); iterator != view.end(); ++iterator) {
-    RecordedMessage message;
-    message.topic = iterator->channel->topic;
-    message.encoding = iterator->channel->messageEncoding;
-    if (iterator->schema) {
-      message.schema_name = iterator->schema->name;
-    }
-    message.log_time = iterator->message.logTime;
-    message.publish_time = iterator->message.publishTime;
-    message.sequence = iterator->message.sequence;
-    if (iterator->message.dataSize > 0) {
-      message.data.assign(iterator->message.data,
-                          iterator->message.data + iterator->message.dataSize);
-    }
-    messages.push_back(std::move(message));
-  }
-  if (!view.status().ok()) {
-    throw std::runtime_error("reader iteration failed: " + view.status().message);
-  }
-  reader.close();
-  return messages;
-}
 
 class Barrier {
 public:

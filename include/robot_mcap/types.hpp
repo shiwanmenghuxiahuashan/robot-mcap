@@ -13,9 +13,9 @@ class FileSystem;
 
 using ChannelId = std::uint16_t;
 
-// How the session files are made durable before the manifest is published.
-// Defined here, not in recorder.hpp, so session_format can describe the
-// recording result without including the recorder API.
+// 会话文件在清单发布前如何持久化。
+// 放在这里而不是 recorder.hpp，让 session 模块能描述录制结果，
+// 同时不需要包含录制器 API。
 enum class DurabilityMode { Close, Sync };
 
 struct Status {
