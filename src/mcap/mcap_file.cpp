@@ -1,3 +1,8 @@
+// McapFile 的实现：把公共 McapFile 接口适配到上游 mcap::McapWriter。
+// 封装边界：本文件负责字符串/通道校验、重复注册复用、发布时间策略和 Status 映射；
+// MCAP 记录布局、分块、索引和 summary 由上游生成。
+// 写入顺序：open 立即写出 magic 和 Header；register_channel 只登记，Schema/Channel
+// 记录在首条消息写入时才落盘；write 缓冲到 chunk；finish 写 DataEnd、summary 和 footer。
 #include "robot_mcap/mcap_file.hpp"
 
 #include "robot_mcap/io.hpp"
@@ -16,7 +21,9 @@
 namespace robot_mcap {
 namespace {
 
-// Adapts the generic byte sink to the upstream writer interface.
+// 把项目内的 OutputSink 适配成上游 mcap::IWritable。
+// 所有权：本对象持有 sink；上游 writer 只保存指针，所以 writer 必须先于本对象销毁。
+// 上游正常收尾时调用 end()，由它关闭 sink；abandon() 只在未 end() 时兜底。
 class SinkWritable final : public mcap::IWritable {
 public:
   explicit SinkWritable(std::unique_ptr<OutputSink> sink) : sink_(std::move(sink)) {}
@@ -40,6 +47,7 @@ public:
 
 protected:
   void handleWrite(const std::byte* data, std::uint64_t size) override {
+    // 上游用 uint64_t 传长度；按 size_t 上限分片，避免 32 位平台上的截断。
     while (size > 0) {
       const auto chunk = static_cast<std::size_t>(
           std::min<std::uint64_t>(size, std::numeric_limits<std::size_t>::max()));
@@ -54,6 +62,8 @@ private:
   bool closed_ = false;
 };
 
+// 判断两次注册的 Schema 描述是否相同；完全相同才允许复用通道。
+// 两者都无 Schema 也算相同（对应 schema_id = 0）。
 bool same_schema(const std::optional<SchemaSpec>& first, const std::optional<SchemaSpec>& second) {
   if (!first || !second) {
     return first.has_value() == second.has_value();
@@ -62,6 +72,8 @@ bool same_schema(const std::optional<SchemaSpec>& first, const std::optional<Sch
          first->data == second->data;
 }
 
+// MCAP 字符串字段带 uint32 长度前缀且必须是 UTF-8，因此非空、长度可表示、
+// 且通过 UTF-8 校验才能写入。topic 和 encoding 共用这条规则。
 bool valid_mcap_text(std::string_view value) {
   return !value.empty() && value.size() <= std::numeric_limits<std::uint32_t>::max() &&
          detail::valid_utf8(value);
@@ -70,9 +82,13 @@ bool valid_mcap_text(std::string_view value) {
 }  // namespace
 
 struct McapFile::Impl {
+  // 成员顺序是语义的一部分：writer 在 output 之后声明，因此先于 output 析构。
+  // McapWriter 析构会调用 close() 写 footer，那时 output 必须仍然有效。
   std::filesystem::path path;
   std::unique_ptr<SinkWritable> output;
   mcap::McapWriter writer;
+  // 按本地注册顺序保存完整 ChannelSpec，索引 i 对应 ChannelId i+1。
+  // used 标记独占创建已经发生过（McapFile 单次使用）；open 表示 writer 仍可写入。
   std::vector<ChannelSpec> channels;
   bool used = false;
   bool open = false;
@@ -81,6 +97,8 @@ struct McapFile::Impl {
     return {operation, path, std::move(detail)};
   }
 
+  // 不写 MCAP 收尾记录，只终止 writer 并关闭 sink；磁盘上留下不完整文件，
+  // 由会话层按 failed 会话保留并发布。
   void abandon() noexcept {
     writer.terminate();
     if (output) {
@@ -89,6 +107,7 @@ struct McapFile::Impl {
     open = false;
   }
 
+  // 先中止 writer 再构造 Status，保证任何失败路径之后 is_open() 都为 false。
   Status fail(const char* operation, std::string detail) {
     abandon();
     return error(operation, std::move(detail));
@@ -97,28 +116,37 @@ struct McapFile::Impl {
 
 McapFile::McapFile() : impl_(std::make_unique<Impl>()) {}
 McapFile::~McapFile() {
+  // 未 finish() 的 writer 在析构时主动中止：上游 McapWriter 析构本身会调用
+  // close() 补写 footer，那会把半截文件伪装成完整 MCAP。
   if (impl_->open) {
     impl_->abandon();
   }
 }
 
 Status McapFile::open(const std::filesystem::path& path, const FileOptions& options) {
+  // 单次使用：第一次成功独占创建后，即使后续失败也不再允许重新 open，
+  // 避免同一个对象先后管理两个文件而让调用方混淆。
   if (impl_->used) {
     return {"open", path, "writer already used"};
   }
   impl_->path = path;
+  // 路径和 chunk 大小先做纯本地校验，失败时还没有创建任何文件。
   if (path.empty() || options.chunk_size_bytes == 0) {
     return impl_->error("open", "output path and positive chunk size are required");
   }
+  // C 文件 API 遇内嵌 NUL 会静默截断路径，提前拒绝而不是写到意外位置。
   if (path.native().find(std::filesystem::path::value_type{}) !=
       std::filesystem::path::string_type::npos) {
     return impl_->error("open", "output path contains an embedded NUL");
   }
   try {
+    // 未注入 FileSystem 时使用进程内的原生实现；测试通过 FileOptions::file_system 替换。
     const auto file_system = options.file_system ? options.file_system : native_file_system();
+    // 独占创建由 sink 完成，这里是“旧会话不被覆盖”的唯一关口。
     impl_->output =
         std::make_unique<SinkWritable>(file_system->create_exclusive(path));
     impl_->used = true;
+    // 通用会话的 profile 固定为空串；首版只用分块和索引，不启用压缩。
     mcap::McapWriterOptions writer_options("");
     writer_options.chunkSize = options.chunk_size_bytes;
     writer_options.compression = mcap::Compression::None;
@@ -126,6 +154,8 @@ Status McapFile::open(const std::filesystem::path& path, const FileOptions& opti
     impl_->open = true;
     return {};
   } catch (const std::exception& error) {
+    // 已创建的空文件不在这里删除：是否清理由调用方决定。
+    // Recorder 启动失败时会调用 SessionArtifacts::cleanup_after_failed_start()。
     return impl_->fail("open", error.what());
   }
 }
@@ -135,6 +165,8 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
     return impl_->error("register_channel", "writer is not open");
   }
   constexpr auto max_field_size = std::numeric_limits<std::uint32_t>::max();
+  // topic、encoding 和 Schema 文本字段都按 MCAP 的 uint32 长度前缀与 UTF-8 规则校验；
+  // Schema 的原始字节只受长度上限约束。
   if (!valid_mcap_text(spec.topic) || !valid_mcap_text(spec.message_encoding) ||
       (spec.schema && (!valid_mcap_text(spec.schema->name) || !valid_mcap_text(spec.schema->encoding) ||
                        spec.schema->data.size() > max_field_size))) {
@@ -143,18 +175,24 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
   const auto existing = std::find_if(impl_->channels.begin(), impl_->channels.end(),
                                      [&](const auto& entry) { return entry.topic == spec.topic; });
   if (existing != impl_->channels.end()) {
+    // 同一 topic 重复注册：描述完全一致就复用已有通道，返回同一个 ID；
+    // 任一字段不同都拒绝，避免同一 topic 在同一文件里混用两种含义。
     if (existing->message_encoding != spec.message_encoding ||
         existing->publish_time_policy != spec.publish_time_policy ||
         !same_schema(existing->schema, spec.schema)) {
       return impl_->error("register_channel", "topic already has a different description");
     }
+    // 复用路径用本地索引 + 1 重建 ID，必须与首次注册时上游分配的 channel.id 一致；
+    // 上游 addChannel 从 1 开始按调用顺序递增，这是适配层依赖的约定。
     id = static_cast<ChannelId>(existing - impl_->channels.begin() + 1);
     return {};
   }
+  // 本地 ID 从 1 开始，最多 65535 个通道；再加一个会让 uint16 回绕。
   if (impl_->channels.size() == std::numeric_limits<ChannelId>::max()) {
     return impl_->error("register_channel", "file has reached the channel ID limit");
   }
   try {
+    // 先登记 Schema 再登记 Channel；上游把 Schema/Channel 记录推迟到首条消息写入时。
     mcap::SchemaId schema_id = 0;
     if (spec.schema) {
       mcap::Schema schema(spec.schema->name, spec.schema->encoding, spec.schema->data);
@@ -167,29 +205,38 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
     id = channel.id;
     return {};
   } catch (const std::exception& error) {
+    // 注册失败按致命处理：上游可能已经改动了内部状态，继续写会产出不一致的文件。
     return impl_->fail("register_channel", error.what());
   }
 }
 
 Status McapFile::write(ChannelId channel, MessageView message) {
+  // 只接受 register_channel 发放过的通道；channel == 0 是无效值。
   if (!impl_->open || channel == 0 || channel > impl_->channels.size()) {
     return impl_->error("write", "writer is closed or channel is unregistered");
   }
+  // 非空消息必须有数据指针，否则上游会按 size 读取空指针。
   if (!message.data && message.size != 0) {
     return impl_->error("write", "payload pointer is required for nonempty messages");
   }
+  // 按注册时声明的策略校验发布时间：SourceRequired 必须带，LogTimeOnly 必须不带，
+  // PerMessage 两者都允许。放在这里是为了让清单里的通道策略和实际写入保持一致。
   const auto policy = impl_->channels[channel - 1].publish_time_policy;
   if ((policy == PublishTimePolicy::SourceRequired && !message.publish_time_ns) ||
       (policy == PublishTimePolicy::LogTimeOnly && message.publish_time_ns)) {
     return impl_->error("write", "publish time does not match the channel policy");
   }
+  // 空载荷仍传有效指针，避免上游在 size == 0 时对空指针做指针运算或 memcpy。
   static constexpr std::byte empty_payload{};
   try {
+    // MCAP 规范：没有 publish_time 时用 log_time 回填；PerMessage 策略允许这种混合。
+    // 消息先进入 chunk 缓冲，只有 chunk 满或 finish() 时才真正写出。
     const auto result = impl_->writer.write({
       channel, message.sequence, message.log_time_ns,
       message.publish_time_ns.value_or(message.log_time_ns), message.size,
       message.size == 0 ? &empty_payload : message.data,
     });
+    // 非 ok 表示写入已经失败（通常是底层 I/O）；整个 writer 作废，不再接受后续消息。
     return result.ok() ? Status{} : impl_->fail("write", result.message);
   } catch (const std::exception& error) {
     return impl_->fail("write", error.what());
@@ -201,6 +248,9 @@ Status McapFile::finish() {
     return impl_->error("finish", "writer is not open");
   }
   try {
+    // 正常收尾：上游 close() 依次写完最后一个 chunk、DataEnd、summary 和 footer，
+    // 最后调用 sink 的 end() 关闭文件。只有无异常返回，磁盘上的产物才是完整 MCAP。
+    // 失败时 fail() 中止 writer，文件保留为不完整产物。
     impl_->writer.close();
     impl_->open = false;
     return {};

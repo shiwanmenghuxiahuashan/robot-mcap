@@ -209,3 +209,13 @@ Windows sources use `_wfopen_s`, `_commit` and `FlushFileBuffers` for directory
 durability, but the Windows build is not validated in this repository. Some Windows
 filesystems reject directory flushes; sync mode reports that as a failure rather than
 claiming confirmation.
+
+
+建议阅读顺序
+
+1. include/robot_mcap/ 六个公共头，先看调用契约。
+2. src/recorder/，并发、队列和停止协议最重。
+3. src/session/，对照 docs/contracts/session-v1.md。
+4. src/recording_flow/ 和 src/plugin_runtime/。
+5. plugins/ros2_jazzy/。
+6. tests/，最后 benchmarks/。

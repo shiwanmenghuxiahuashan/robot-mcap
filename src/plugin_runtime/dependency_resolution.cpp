@@ -5,13 +5,19 @@
 #include <utility>
 #include <vector>
 
+// resolve_start_order 的实现：构造服务提供者表、连边、做稳定拓扑排序。
+// 纯函数，错误以 Status 返回；成功时 order 恰好包含全部插件下标各一次。
+
 namespace robot_mcap::detail {
 namespace {
 
+// 所有解析错误使用同一个 operation，宿主可以按来源过滤诊断。
 Status error(std::string detail) {
   return {"plugin_runtime", {}, std::move(detail)};
 }
 
+// 服务提供者。name 是诊断用服务名，provider 是宿主 "host" 或插件 id，
+// version 用于最低版本比较。
 struct Provider {
   std::string name;
   std::string provider;
@@ -27,12 +33,14 @@ Status resolve_start_order(const std::vector<PluginDescriptor>& descriptors,
   order.clear();
 
   // 每个服务只允许一个提供者。宿主服务也放在同一张表里，插件不能覆盖宿主，
-  // 缺少宿主服务时也走统一的缺失依赖报错。
+  // 缺少宿主服务时也走统一的缺失依赖报错。先插入宿主，再按选择顺序插入插件；
+  // 重复提供立即失败，并报出先占用该服务的 provider。
   std::unordered_map<std::string, Provider> providers;
   for (const auto& service : host_services) {
     providers.emplace(service.service,
                       Provider{service.name, service.provider, service.version, -1});
   }
+  // index 是调用方的选择顺序，后面在多个插件同时就绪时用作平局判据。
   for (std::size_t index = 0; index < descriptors.size(); ++index) {
     const auto& descriptor = descriptors[index];
     for (const auto& provision : descriptor.provides) {
@@ -47,8 +55,8 @@ Status resolve_start_order(const std::vector<PluginDescriptor>& descriptors,
     }
   }
 
-  // 建立依赖边。可选依赖缺失或版本过旧时不加边，插件通过 find() 观察到
-  // 该能力不可用。
+  // 建立依赖边。强制依赖缺失或版本不足在解析期就失败，早于任何插件代码；
+  // 可选依赖缺失或版本过旧时不加边，插件通过 find() 观察到该能力不可用。
   const auto count = descriptors.size();
   std::vector<std::vector<int>> dependents(count);
   std::vector<int> indegree(count, 0);
@@ -72,6 +80,8 @@ Status resolve_start_order(const std::vector<PluginDescriptor>& descriptors,
                      provider->second.provider + " provides " +
                      std::to_string(provider->second.version));
       }
+      // 只有插件提供者形成拓扑边；宿主服务在 start 前已就绪，不需要排序。
+      // 插件 require 自己 provides 的服务会形成自环，最终按依赖循环报错。
       if (provider->second.plugin_index >= 0) {
         dependents[static_cast<std::size_t>(provider->second.plugin_index)]
             .push_back(static_cast<int>(index));
@@ -81,7 +91,8 @@ Status resolve_start_order(const std::vector<PluginDescriptor>& descriptors,
   }
 
   // 稳定的拓扑排序。多个插件同时就绪时选择下标最小的那个，
-  // 因此调用方的选择顺序是平局时的决定因素。
+  // 因此调用方的选择顺序是平局时的决定因素；结果与 providers 的
+  // unordered_map 迭代顺序无关。
   std::vector<bool> done(count, false);
   order.reserve(count);
   for (std::size_t step = 0; step < count; ++step) {
@@ -92,6 +103,8 @@ Status resolve_start_order(const std::vector<PluginDescriptor>& descriptors,
         break;
       }
     }
+    // 没有入度为 0 的节点说明剩余子图含环。报告所有未处理的插件：其中可能
+    // 有只是被环阻塞的下游插件，所以列表是超集，但足以定位问题。
     if (pick < 0) {
       std::string cycle;
       for (std::size_t index = 0; index < count; ++index) {

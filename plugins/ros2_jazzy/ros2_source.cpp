@@ -25,9 +25,15 @@
 #include <utility>
 #include <vector>
 
+// ROS 2 数据源原生模块：发现配置的 topic，用 GenericSubscription 接收 CDR
+// 原始字节，经 IMessageSink::submit_copy 交给核心；自身不写 MCAP。
+// executor、订阅和 TopicState 的生命周期都约束在这个文件内；核心不认识
+// ROS，两者只通过 IMessageSink、IRecordingStatus 和 IPrecheckRegistry 交互。
+
 namespace robot_mcap::ros2 {
 namespace {
 
+// 本进程 system_clock 的 Unix epoch 纳秒；rmw 不提供接收时间戳时用它回退。
 std::uint64_t now_ns() {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
   return static_cast<std::uint64_t>(
@@ -36,6 +42,9 @@ std::uint64_t now_ns() {
 
 class Ros2SourcePlugin;
 
+// 把插件预检接入 IPrecheckRegistry。预检在 RecordingFlow::start() 内、核心
+// 启动之前运行，此时数据源的 executor 线程尚未创建，可以安全直接读 node_
+// 的 topic 图并写 present_at_start。
 class Ros2Precheck final : public IPrecheck {
 public:
   explicit Ros2Precheck(Ros2SourcePlugin* plugin) : plugin_(plugin) {}
@@ -45,9 +54,13 @@ private:
   Ros2SourcePlugin* plugin_;
 };
 
+// 一次录制对应一个插件实例：apply() 建节点、缓存 Schema、注册预检和关停
+// 动作；activate() 才启动发现定时器和 executor 线程开始生产。
 class Ros2SourcePlugin final : public robot_mcap::IPlugin {
 public:
   Ros2SourcePlugin() = default;
+  // 兜底关停，正常路径已由 Scope 的 stop/wait/cleanup 完成，这里必须幂等。
+  // cancel() 可从任意线程调用；订阅和节点在析构函数体之后才释放。
   ~Ros2SourcePlugin() override {
     stopping_.store(true);
     if (executor_) {
@@ -61,6 +74,9 @@ public:
     }
   }
 
+  // 六个服务都必需：配置、诊断、计数由宿主绑定，IMessageSink、
+  // IRecordingStatus、IPrecheckRegistry 由 RecordingFlowPlugin 提供。依赖排序
+  // 保证 flow 先 apply/activate，因此 activate() 时核心已经在录制。
   PluginDescriptor describe() const override {
     PluginDescriptor descriptor;
     descriptor.id = "ros2_source";
@@ -75,6 +91,9 @@ public:
     return descriptor;
   }
 
+  // 装配阶段：取服务、加载每个 topic 的 Schema、创建节点、注册关停回调。
+  // load_message_schema 返回失败只记诊断并继续，required topic 会在预检阶段
+  // 导致启动失败；加载或建节点抛出的异常则中止 apply，由 runtime 回滚。
   void apply(Context& context, Scope& scope) override {
     config_ = context.require<IRos2SourceConfig>();
     diagnostics_ = context.require<IRos2Diagnostics>();
@@ -95,6 +114,8 @@ public:
       topics_.push_back(std::move(state));
     }
 
+    // rclcpp 默认拒绝同一 context 内的重名节点，进程内自增后缀让多个插件
+    // 实例（测试或并行录制）可以共存。
     static std::atomic<std::uint64_t> node_counter{0};
     std::string node_name = config_->options().node_name;
     if (node_name.empty()) {
@@ -103,6 +124,9 @@ public:
     node_name += "_" + std::to_string(node_counter.fetch_add(1) + 1);
     node_ = std::make_shared<rclcpp::Node>(node_name);
 
+    // 与 runtime 关停四阶段对应：stop 取消定时器和 executor（停止生产），
+    // wait join executor 线程，cleanup 在 flow finalize（核心停写）之后释放
+    // 订阅和节点。订阅必须在 join 之后释放，否则回调会访问已销毁状态。
     scope.on_stop([this] { stop_executor(); });
     scope.on_wait([this] { join_executor(); });
     scope.on_cleanup([this] { cleanup(); });
@@ -110,6 +134,10 @@ public:
                                      std::make_shared<Ros2Precheck>(this)));
   }
 
+  // 前置条件：flow 已 activate 并启动 Recorder（recording() 为 true）。
+  // 先同步发现一次，再起 200 ms 墙钟定时器和单线程 executor：定时器补订阅
+  // 晚出现的 topic（发现延迟上界约 200 ms），executor 串行执行定时器与订阅
+  // 回调。创建线程之前的检查失败直接返回 Status，之后的失败由 runtime 回滚。
   Status activate() override {
     if (!status_->recording()) {
       return {"ros2_source_activate", {}, "recording flow is not started"};
@@ -131,9 +159,16 @@ public:
     return {};
   }
 
+  // 在 Recorder::start() 之前运行，最多等 2 秒让 required topic 完成 DDS
+  // 发现。allow_late 的 required topic 不阻塞启动，留给 discover() 补订阅。
+  // 判定项：Schema 可用、typesupport 可加载、topic 存在且类型唯一匹配。
+  // 不检查发布端 QoS 与配置的兼容性：reliable 订阅与 best_effort 发布端在
+  // DDS 层不匹配，这段代码不会报错，表现为一条消息都收不到。
   PrecheckResult precheck() {
     using clock = std::chrono::steady_clock;
     const auto deadline = clock::now() + std::chrono::seconds(2);
+    // 20 ms 轮询、2 秒上限：兼顾 DDS 发现延迟和启动延迟；超时后不再等待，
+    // 由下面逐项检查给出具体失败原因。
     for (;;) {
       const auto graph = node_ ? node_->get_topic_names_and_types()
                                : std::map<std::string, std::vector<std::string>>{};
@@ -170,6 +205,8 @@ public:
         }
         continue;
       }
+      // 只验证类型支持库能加载，不保留句柄；创建 generic subscription 时会
+      // 再次按类型名加载。可选 topic 的失败降级为诊断。
       try {
         (void)rclcpp::get_typesupport_library(state.option.type,
                                               "rosidl_typesupport_cpp");
@@ -196,6 +233,8 @@ public:
         }
         continue;
       }
+      // 同名 topic 出现多个类型或与配置不符都视为冲突：无法确定 CDR 对应
+      // 哪个类型，required 直接失败，可选跳过并留诊断。
       const bool expected =
           std::find(entry->second.begin(), entry->second.end(), state.option.type) !=
           entry->second.end();
@@ -209,17 +248,22 @@ public:
                            "skip_topic"});
         continue;
       }
+      // 记录预检时已存在的 topic，供 discover() 区分晚出现并只报一次诊断。
       state.present_at_start = true;
     }
     return {"", true, {}};
   }
 
 private:
+  // 每个配置 topic 的运行时状态。option/schema 在 apply() 后只读；
+  // present_at_start 在预检阶段写一次；其余字段只由 executor 线程修改
+  // （首次 discover() 发生在线程启动之前），因此不需要加锁。
   struct TopicState {
     Ros2TopicOption option;
     SchemaText schema;
     bool present_at_start = false;
     bool subscribed = false;
+    // *_reported 把会反复触发的诊断限制为每个 topic 一条。
     bool late_reported = false;
     bool conflict_reported = false;
     bool queue_full_reported = false;
@@ -227,6 +271,9 @@ private:
     rclcpp::GenericSubscription::SharedPtr subscription;
   };
 
+  // 定时器回调（executor 线程）：重扫 topic 图，为刚出现或类型已匹配的
+  // topic 建订阅。每个 topic 最多成功订阅一次；stopping_ 由宿主线程置位，
+  // 用于让回调尽早退出，但正在进行的这一轮仍可能完成。
   void discover() {
     if (stopping_.load() || !node_) {
       return;
@@ -241,6 +288,8 @@ private:
       const auto& types = entry->second;
       const bool expected =
           std::find(types.begin(), types.end(), state.option.type) != types.end();
+      // 类型不唯一时不能把 CDR 交给错误的 Schema；诊断只报一次，之后类型
+      // 恢复唯一仍会订阅。
       if (!expected || types.size() > 1) {
         if (!state.conflict_reported) {
           diagnostics_->add(
@@ -265,6 +314,10 @@ private:
     }
   }
 
+  // 先用同一份 Schema 注册 MCAP channel，再创建通用订阅；channel id 固定后
+  // 回调只引用它。已知副作用：订阅创建失败时 channel 已经注册，会留下一个
+  // 0 消息的通道。Schema 无效、注册失败或订阅创建失败都只记诊断并返回
+  // false；定时器每 200 ms 重试，因此这些诊断可能重复追加。
   bool create_subscription(std::size_t index) {
     auto& state = topics_[index];
     if (!state.schema.ok()) {
@@ -272,6 +325,9 @@ private:
                          state.schema.error, "skip_topic"});
       return false;
     }
+    // CDR 载荷不统一携带可用的时间字段，适配层也不解码消息；发布时间只能
+    // 来自 rmw source timestamp。用 PerMessage 允许部分消息有源时间、其余由
+    // 核心回填 log_time 并在 timing.ndjson 标记回填行。
     const robot_mcap::ChannelSpec spec{
         state.option.topic, "cdr",
         robot_mcap::SchemaSpec{state.schema.type, state.schema.encoding,
@@ -286,6 +342,8 @@ private:
       return false;
     }
     try {
+      // 消息 shared_ptr 由 executor 持有到回调返回；submit_copy 在返回前复制
+      // 字节，因此回调不保存它。index 是 apply() 时 topics_ 的固定下标。
       state.subscription = node_->create_generic_subscription(
           state.option.topic, state.option.type, state.option.qos.to_rclcpp(),
           [this, index](std::shared_ptr<rclcpp::SerializedMessage> message,
@@ -301,6 +359,13 @@ private:
     return true;
   }
 
+  // 单线程 executor 保证回调串行，state 的计数和 *_reported 标志无需原子。
+  // log_time 是采集入口时间：优先 rmw 的 received_timestamp（Unix epoch
+  // 纳秒），中间件填 0 时回退 now_ns()。
+  // publish_time 取 rmw 的 source_timestamp，即发布端写入时间，不是消息里的
+  // header.stamp；为 0 时留空，由核心按 PerMessage 策略回填并标记。
+  // sequence 固定 0：适配层不使用 rmw 的 publication_sequence_number；
+  // source_clock 为空，不携带设备时钟证据。
   void on_message(std::size_t index,
                   const std::shared_ptr<rclcpp::SerializedMessage>& message,
                   const rclcpp::MessageInfo& info) {
@@ -325,6 +390,9 @@ private:
         serialized.buffer_length,
         0,
         std::nullopt};
+    // 只有提交成功才计入 received。QueueFull 每个 topic 只报一次；其余错误
+    // （Stopped、WriterFailed、InvalidArgument）不在这里诊断，核心会把前两者
+    // 计入清单的 rejected 统计。单条消息的失败结果被丢弃。
     const auto result = sink_->submit_copy(state.channel, view);
     if (result.ok()) {
       stats_->received(state.option.topic);
@@ -336,6 +404,8 @@ private:
     }
   }
 
+  // 幂等，on_stop 和 cleanup() 都会调用。先置 stopping_ 让 discover() 退出，
+  // 再取消定时器和 executor；cancel() 只唤醒 spin()，不等待在途回调。
   void stop_executor() {
     stopping_.store(true);
     if (discovery_timer_) {
@@ -346,12 +416,16 @@ private:
     }
   }
 
+  // 必须在释放订阅和节点之前调用。runtime 的 wait 阶段保证它在 flow 停止
+  // Recorder 之前完成，因此回调不会在核心停写之后继续提交消息。
   void join_executor() {
     if (executor_thread_.joinable()) {
       executor_thread_.join();
     }
   }
 
+  // release 阶段：先停再 join，然后按依赖逆序释放订阅、定时器、executor 和
+  // 节点。此时 sink 仍由宿主持有，但 executor 已停止，不会再提交。
   void cleanup() {
     stop_executor();
     join_executor();
@@ -373,19 +447,26 @@ private:
   rclcpp::TimerBase::SharedPtr discovery_timer_;
   std::vector<TopicState> topics_;
   std::thread executor_thread_;
+  // 宿主线程写、executor 线程读，用 atomic 避免数据竞争。
   std::atomic<bool> stopping_{false};
 };
 
+// StartContext 只含输出目录和空间要求，ROS 预检不使用；目录一致性由
+// RecordingFlow::attach_sink 校验。
 PrecheckResult Ros2Precheck::run(const StartContext&) { return plugin_->precheck(); }
 
 }  // namespace
 
+// 模块内工厂：对象必须由本模块创建，再由下面的 destroy 在同一模块内 delete，
+// 否则模块卸载后析构代码可能已不可用。
 std::unique_ptr<robot_mcap::IPlugin> make_ros2_source_plugin() {
   return std::make_unique<Ros2SourcePlugin>();
 }
 
 }  // namespace robot_mcap::ros2
 
+// 原生模块 ABI v1 入口，符号名必须与 kPluginModuleEntryPoint 一致。
+// module 为静态存储：runtime 只保存指针，在模块卸载前一直使用。
 extern "C" {
 #ifdef _WIN32
 __declspec(dllexport)

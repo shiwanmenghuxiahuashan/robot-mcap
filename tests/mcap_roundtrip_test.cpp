@@ -1,3 +1,10 @@
+// 单文件 MCAP 往返测试：用 McapFile 写入，再用上游 mcap::McapReader 读回，
+// 验证 schema、原始载荷、纳秒时间戳、sequence 和通道复用规则在字节层面不变。
+// 不经过 Recorder、会话目录或清单，只锁定 mcap 模块对上游写入器的适配。
+// 由 CTest 目标 mcap_roundtrip 调用，唯一参数是测试输出目录；用例通常先删除
+// 自己的旧文件，test_existing_file 例外，它复用前一步的输出。失败通常意味着
+// 适配层丢了字段，或上游写入器的索引、压缩选项被改动。
+
 #include "robot_mcap/mcap_file.hpp"
 
 #include <mcap/reader.hpp>
@@ -10,6 +17,8 @@
 
 namespace {
 
+// 没有引入测试框架：断言失败即抛异常，main 捕获后返回 1。
+// Status 重载把 operation 和 detail 拼进错误信息，失败时能定位到具体调用。
 void require(bool condition, const char* detail) {
   if (!condition) {
     throw std::runtime_error(detail);
@@ -22,6 +31,12 @@ void require(const robot_mcap::Status& status) {
   }
 }
 
+// 锁定写入适配的对外承诺：相同通道描述复用 ID，编码变化拒绝；SourceRequired
+// 通道缺 publish time 必须失败，默认 LogTimeOnly 通道多给 publish time 也必须
+// 失败；schema、原始字节、纳秒时间和源 sequence 原样进入 MCAP；默认不压缩，
+// 带 Chunk 索引和逐通道消息索引。
+// 时间取固定非零纳秒值，publish_time 比 log_time 少 1 ns，字段互换或回填都会
+// 被断言发现；原始载荷含 0x00/0xff，能发现按文本处理载荷的实现。
 void test_roundtrip(const std::filesystem::path& directory) {
   using namespace robot_mcap;
   const auto path = directory / "roundtrip.mcap";
@@ -93,6 +108,9 @@ void test_roundtrip(const std::filesystem::path& directory) {
   require(++it == messages.end() && messages.status().ok(), "unexpected messages or read error");
 }
 
+// 已存在同名文件时 open 必须失败，错误带 operation="open" 和原路径，且原文件
+// 字节数不变。失败意味着会话可能覆盖旧产物。
+// 本用例复用 test_roundtrip 写出的文件，main 中的调用顺序不能调换。
 void test_existing_file(const std::filesystem::path& directory) {
   const auto path = directory / "roundtrip.mcap";
   const auto bytes_before = std::filesystem::file_size(path);
@@ -103,6 +121,10 @@ void test_existing_file(const std::filesystem::path& directory) {
   require(std::filesystem::file_size(path) == bytes_before, "existing output was overwritten");
 }
 
+// 析构未 finish() 的 McapFile 不能发布完整文件：上游 reader 要么打不开，要么
+// 读不到 Summary。正常结束进程和磁盘上格式完整是两回事，这条守住后者。
+// 同时覆盖写入参数边界：nullptr 加非零长度必须拒绝，零长度载荷允许并以空
+// 指针写入。
 void test_unfinished_file(const std::filesystem::path& directory) {
   const auto path = directory / "unfinished-test.mcap";
   std::filesystem::remove(path);
@@ -121,6 +143,12 @@ void test_unfinished_file(const std::filesystem::path& directory) {
           "destructor unexpectedly published a complete file");
 }
 
+// 上游 MCAP 的字符串字段要求合法 UTF-8。这里覆盖孤立续字节、过长编码、代理区
+// 码点、超出 U+10FFFF 和截断序列，分别打在 topic、message encoding、schema
+// name 和 schema encoding 上；失败的注册不能消耗 channel ID。
+// 合法中文 topic 和 emoji schema 名必须保留；schema data 是原始字节，允许非
+// UTF-8（示例用 "\xff"），只有名称和编码按文本校验。非法值被接受会让 MCAP 带
+// 无效 UTF-8，合法值被误拒则无谓限制命名。
 void test_mcap_strings(const std::filesystem::path& directory) {
   const auto path = directory / "utf8-test.mcap";
   std::filesystem::remove(path);
@@ -144,6 +172,8 @@ void test_mcap_strings(const std::filesystem::path& directory) {
   require(writer.finish());
 }
 
+// 路径中间嵌入 NUL 时原生文件 API 会静默截断到前缀。open 必须在创建任何文件
+// 之前拒绝，且不能在截断后的路径留下文件，否则产物会落到错误位置。
 void test_embedded_nul_path(const std::filesystem::path& directory) {
   const auto prefix = directory / "nul-test.mcap";
   std::filesystem::remove(prefix);
@@ -160,6 +190,7 @@ void test_embedded_nul_path(const std::filesystem::path& directory) {
 int main(int argc, char** argv) {
   try {
     require(argc == 2, "expected a test output directory");
+    // 顺序有依赖：test_existing_file 使用 test_roundtrip 留下的文件。
     test_roundtrip(argv[1]);
     test_existing_file(argv[1]);
     test_unfinished_file(argv[1]);

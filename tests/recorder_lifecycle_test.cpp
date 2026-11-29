@@ -1,3 +1,9 @@
+// Recorder 生命周期集成测试：直接驱动公开 API，验证会话从 start 到 stop 的状态机、
+// 有界队列、写线程与磁盘产物（MCAP、timing 旁路、manifest）。
+//
+// 参数：argv[1] 是输出根目录，argv[2] 是可选的会话夹具目录。每个用例各自建子目录
+// 并使用真实文件系统；需要故障的用例经 FileSystem/OutputSink 注入。CHECK 失败即
+// 抛异常，main 转成非零退出码；进程挂起由 CTest TIMEOUT（120s）兜底。
 #include "robot_mcap/io.hpp"
 #include "robot_mcap/recorder.hpp"
 
@@ -52,6 +58,7 @@ using robot_mcap::SubmitResult;
 using robot_mcap_test::RecordedMessage;
 using robot_mcap_test::read_messages;
 
+// CHECK 失败即抛出带 file:line 的异常；本文件不用 gtest，由 main 统一兜底。
 #define CHECK(condition)                                                                  \
   do {                                                                                    \
     if (!(condition)) {                                                                   \
@@ -60,6 +67,8 @@ using robot_mcap_test::read_messages;
     }                                                                                     \
   } while (false)
 
+// CHECK_OK 把 Status 的 operation/path/detail 带进异常，失败时能直接看出是哪个
+// 产物、哪一步出错。
 void check_ok(const Status& status) {
   if (!status.ok()) {
     throw std::runtime_error(status.operation + " " + status.path.string() + ": " +
@@ -77,6 +86,8 @@ std::vector<std::byte> bytes_of(std::string_view text) {
   return result;
 }
 
+// 载荷前 4 字节是小端 sequence，落盘后按内容识别消息，验证乱序、去重和丢失；
+// 其余字节填 0xA5，使不同长度的载荷也能区分。
 std::vector<std::byte> sequence_payload(std::uint32_t sequence, std::size_t size = 8) {
   std::vector<std::byte> result(std::max<std::size_t>(size, 4), std::byte{0xA5});
   for (int index = 0; index < 4; ++index) {
@@ -102,6 +113,7 @@ OwnedMessage owned_message(std::vector<std::byte> data, std::uint64_t log_time =
   return message;
 }
 
+// 默认选项把队列压到 1 MiB；默认的 64 MiB 会让队列边界用例难以触发。
 RecorderOptions base_options(const std::filesystem::path& parent, std::string session_id) {
   RecorderOptions options;
   options.parent_directory = parent;
@@ -110,10 +122,12 @@ RecorderOptions base_options(const std::filesystem::path& parent, std::string se
   return options;
 }
 
+// 多数用例只关心生命周期，用 LogTimeOnly 的 raw 通道避免发布时间策略干扰。
 ChannelSpec raw_channel(std::string topic) {
   return {std::move(topic), "raw", std::nullopt, PublishTimePolicy::LogTimeOnly};
 }
 
+// 一次读完整个产物；打开或读取失败即抛异常，避免调用方漏检。
 std::string read_file(const std::filesystem::path& path) {
   std::ifstream input(path, std::ios::binary);
   if (!input) {
@@ -126,13 +140,15 @@ std::string read_file(const std::filesystem::path& path) {
   return data;
 }
 
+// 先删后建，保证每个用例从空目录开始，上次失败的残留不会影响本次结果。
 void reset_directory(const std::filesystem::path& path) {
   std::error_code ignored;
   std::filesystem::remove_all(path, ignored);
   std::filesystem::create_directories(path);
 }
 
-// Minimal JSON parser used to inspect manifests and timing rows.
+// 极简 JSON 解析器，只用于读回 manifest 和 timing 旁路做字段断言，避免引入测试
+// 依赖。解析拒绝重复键，与 v1 契约对清单的要求一致。
 struct Json {
   enum class Type { Null, Bool, Number, String, Array, Object };
 
@@ -196,6 +212,8 @@ struct Json {
   }
 };
 
+// 递归下降解析，覆盖产物里出现的 JSON 子集：null/bool/number/string/array/object。
+// 数字保留原文，由 as_u64 按需转换。
 class JsonParser {
 public:
   explicit JsonParser(std::string_view input) : input_(input) {}
@@ -477,6 +495,7 @@ private:
 
 Json parse_json(std::string_view text) { return JsonParser(text).parse(); }
 
+// 多线程用例的起跑栅栏：count 个参与者都到达后同时放行。
 class Barrier {
 public:
   explicit Barrier(std::size_t count) : count_(count) {}
@@ -490,8 +509,8 @@ public:
       ++generation_;
       condition_.notify_all();
     } else {
-      // Untimed waits keep ThreadSanitizer clean on this glibc; CTest's TIMEOUT is
-      // the hang detector for the test process.
+      // 用无超时等待：在这套 glibc 上可让 ThreadSanitizer 保持干净；测试进程
+      // 挂起由 CTest 的 TIMEOUT 负责发现。
       condition_.wait(lock, [&] { return generation != generation_; });
     }
   }
@@ -504,8 +523,8 @@ private:
   std::condition_variable condition_;
 };
 
-// Blocks the writer thread inside a sink write so queue and stop boundaries can be
-// observed deterministically.
+// 把写线程卡在 OutputSink::write 内部，使队列和 stop 边界可以被确定地观察；
+// release 之前写线程不会继续。
 class Gate {
 public:
   void enable() {
@@ -542,6 +561,7 @@ private:
   bool blocked_ = false;
 };
 
+// RAII 放行 Gate：用例中途 CHECK 抛异常时也会释放写线程，避免析构 join 挂死。
 class GateRelease {
 public:
   explicit GateRelease(Gate& gate) : gate_(gate) {}
@@ -553,7 +573,7 @@ private:
   Gate& gate_;
 };
 
-// Parks a finalization stage until the test releases it.
+// 在收尾阶段（例如 sync_file）暂停写线程，用于在 finalize 进行中观察提交和统计。
 class BlockingPoint {
 public:
   void enter() {
@@ -581,6 +601,7 @@ private:
   bool released_ = false;
 };
 
+// RAII 释放 BlockingPoint；异常路径同样保证释放。
 class BlockingRelease {
 public:
   explicit BlockingRelease(BlockingPoint& point) : point_(point) {}
@@ -592,16 +613,19 @@ private:
   BlockingPoint& point_;
 };
 
+// OutputSink 的故障注入开关：可在任意一次 write、flush 或 close 上抛异常，
+// 分别模拟磁盘写满、fsync 失败和关闭失败。
 struct SinkControl {
   std::atomic<bool> fail_write{false};
   std::atomic<bool> fail_flush{false};
   std::atomic<bool> fail_close{false};
-  // One-based write call number to fail; zero disables.
+  // 让第几次 write 调用失败（从 1 开始）；0 表示不按次数失败。
   std::atomic<int> fail_on_write_call{0};
   std::atomic<int> write_calls{0};
   std::shared_ptr<Gate> gate;
 };
 
+// 包装真实原生 sink：成功路径与生产实现完全一致，只在 control 指定的调用上抛异常。
 class ControlledSink final : public robot_mcap::OutputSink {
 public:
   ControlledSink(std::unique_ptr<robot_mcap::OutputSink> inner,
@@ -650,6 +674,9 @@ private:
   bool closed_ = false;
 };
 
+// FileSystem 故障注入层：各方法先执行测试挂上的回调（可抛异常模拟该步骤失败），
+// 再委托原生实现。sync/rename 调用按序记录，供断言持久化顺序；回调由录制的
+// start 线程或写线程串行调用，无需加锁。
 class TestFileSystem final : public robot_mcap::FileSystem {
 public:
   std::shared_ptr<robot_mcap::FileSystem> native = robot_mcap::native_file_system();
@@ -661,6 +688,8 @@ public:
   std::function<void(const std::filesystem::path&)> on_rename;
   std::function<void(const std::filesystem::path&)> on_sha256;
 
+  // 只给数据卷和 timing 旁路的 .partial 文件套 ControlledSink；config/manifest
+  // 走原生 sink，这样“文件创建失败”和“写入失败”可以分别注入。
   std::unique_ptr<robot_mcap::OutputSink> create_exclusive(
       const std::filesystem::path& path) override {
     if (on_create) {
@@ -736,6 +765,8 @@ private:
   std::vector<std::string> calls_;
 };
 
+// 返回第一个包含 needle 的调用下标；找不到返回 calls.size()，所以可以用 < 断言
+// “某调用发生在另一调用之前”。
 std::size_t call_index(const std::vector<std::string>& calls, std::string_view needle) {
   for (std::size_t index = 0; index < calls.size(); ++index) {
     if (calls[index].find(needle) != std::string::npos) {
@@ -747,10 +778,16 @@ std::size_t call_index(const std::vector<std::string>& calls, std::string_view n
 
 std::filesystem::path make_session(const std::filesystem::path& parent,
                                    std::string_view session_id) {
-  // The recorder resolves its session directory against the process working directory.
+  // recorder 用 absolute(parent_directory) / session_id 解析会话目录；测试用同样的
+  // 算法得到期望路径，避免依赖进程当前工作目录。
   return std::filesystem::absolute(parent) / std::string(session_id);
 }
 
+// 完整成功路径：从公开 API 走到磁盘，逐字段核对 v1 会话契约。
+// 同时锁定：重复注册同一描述复用 channel id；描述冲突只拒绝该次注册并记诊断；
+// 非法提交返回 InvalidArgument 且不计入 rejected；submit_copy 复制载荷，
+// submit_owned 成功后才接管缓冲；多次 stop_async 与 stop 共享同一结果。
+// 失败意味着公开 API 或清单/配置快照契约发生漂移。
 void test_finalized_session(const std::filesystem::path& root) {
   const auto parent = root / "finalized";
   reset_directory(parent);
@@ -783,7 +820,7 @@ void test_finalized_session(const std::filesystem::path& root) {
   CHECK_OK(recorder.register_channel(raw_channel("/sensor/raw"), raw_id));
   CHECK(raw_id == 2);
 
-  // Invalid submissions are reported but are not counted as rejected source messages.
+  // 非法提交会返回错误，但不算作被拒绝的源消息（清单里的 rejected 应为 0）。
   CHECK(recorder.submit_copy(99, MessageView{1, std::nullopt, nullptr, 0, 0, std::nullopt}).error ==
         SubmitError::InvalidArgument);
   CHECK(recorder.submit_copy(temperature_id,
@@ -924,6 +961,9 @@ void test_finalized_session(const std::filesystem::path& root) {
   CHECK(!std::filesystem::exists(session / "recording-config.json.tmp"));
 }
 
+// 无通道、无消息的会话仍须正常收尾：MCAP 为空但 state=finalized，message_count、
+// 首尾 log_time 和统计均为 0 或 null。失败通常意味着空会话被误判为失败，或收尾
+// 依赖至少一条消息。
 void test_empty_session(const std::filesystem::path& root) {
   const auto parent = root / "empty";
   reset_directory(parent);
@@ -948,6 +988,11 @@ void test_empty_session(const std::filesystem::path& root) {
   CHECK(manifest.at("statistics").at("finalized_messages").as_u64() == 0);
 }
 
+// start 参数校验与生命周期边界：非法 session_id（空、首字符非字母数字、点、空格、
+// 路径分隔符、超过 64 字节、非 ASCII）必须拒绝；已存在的目录必须原样保留；
+// 重复 start 拒绝；start 前 stop 返回 NotStarted 但不消耗实例；start 前的
+// register/submit 被拒，start 后恢复；停止后先报状态错误再做参数校验。
+// 失败意味着调用方可能覆盖旧会话或误用状态机。
 void test_session_validation(const std::filesystem::path& root) {
   const auto parent = root / "validation";
   reset_directory(parent);
@@ -1022,7 +1067,7 @@ void test_session_validation(const std::filesystem::path& root) {
     CHECK(!recorder.register_channel(raw_channel("/after"), id).ok());
     CHECK(recorder.submit_owned(id, owned_message(sequence_payload(2))).error ==
           SubmitError::Stopped);
-    // Lifecycle state takes precedence over argument validation.
+    // 生命周期状态先于参数校验：即使参数非法，停止后也报 Stopped。
     CHECK(recorder.submit_copy(id, MessageView{0, std::nullopt, nullptr, 1, 0, std::nullopt})
               .error == SubmitError::Stopped);
     const auto manifest = parse_json(read_file(parent / "before-start" / "manifest.json"));
@@ -1030,6 +1075,10 @@ void test_session_validation(const std::filesystem::path& root) {
   }
 }
 
+// 有界队列：上限 8 字节、每条载荷 8 字节、chunk_size=1 让每条消息触发一次 sink
+// 写。Gate 卡住第一条消息的写，此时它已出队、不再占队列预算；第二条正好填满；
+// 第三条和 9 字节的单条消息返回 QueueFull，后者永远无法被该实例接收。释放 Gate
+// 后 stop 仍须排空已入队的第二条消息，且 accepted/rejected 与写入数一致。
 void test_queue_full(const std::filesystem::path& root) {
   const auto parent = root / "queue";
   reset_directory(parent);
@@ -1061,8 +1110,8 @@ void test_queue_full(const std::filesystem::path& root) {
             .submit_owned(channel, owned_message(sequence_payload(4, 9)))
             .error == SubmitError::QueueFull);
 
-  // Stop while the writer is still gated and message 2 is queued; releasing the gate
-  // must drain message 2 before finalization.
+  // 写线程仍被 Gate 卡住、消息 2 还在队列时发起 stop；放行后必须在收尾前排空
+  // 消息 2。
   auto future = recorder.stop_async();
   gate->release();
   const auto result = future.get();
@@ -1079,6 +1128,11 @@ void test_queue_full(const std::filesystem::path& root) {
   CHECK(manifest.at("statistics").at("finalized_messages").as_u64() == 2);
 }
 
+// submit 与 stop 的并发竞态：4 个生产者各提交 150 条，stop 在“每个生产者至少
+// 有一条被接受”后发起。凡是 ok() 的提交都必须落盘且恰好一次，失败提交不得出现
+// 在 MCAP 中；accepted == writer_processed == finalized_messages。重复 8 轮覆盖
+// 不同调度；stop 时队列是否非空取决于写线程进度，排空路径由 queue-full 和
+// stop-while-parked 用例确定性地覆盖。失败意味着停止协议丢消息、重复写或计数错位。
 void test_stop_race(const std::filesystem::path& root) {
   constexpr int kProducers = 4;
   constexpr int kMessages = 150;
@@ -1094,8 +1148,9 @@ void test_stop_race(const std::filesystem::path& root) {
     CHECK_OK(recorder.register_channel(raw_channel("/race"), channel));
 
     auto barrier = std::make_shared<Barrier>(kProducers + 1);
-    // The stopper waits until every producer has at least one accepted message, so
-    // the drain-at-stop path is exercised instead of only the already-stopped path.
+    // stopper 等到每个生产者至少有一条被接受再调用 stop，让提交与停止真正重叠；
+    // 停止时队列是否非空取决于写线程进度，排空路径由 queue/stop-parked 用例
+    // 确定性地覆盖。
     auto first_accepted = std::make_shared<Barrier>(kProducers + 1);
     std::vector<std::vector<bool>> succeeded(
         kProducers, std::vector<bool>(kMessages, false));
@@ -1174,6 +1229,10 @@ void test_stop_race(const std::filesystem::path& root) {
   }
 }
 
+// 写入中途失败：Gate 卡住第一条消息的 chunk 写，先让三条消息全部被接受，再打开
+// 失败开关。写线程内的失败应停止接收、丢弃剩余队列消息，但保留 .partial 并发布
+// failed 清单；writer_processed=0 说明失败的那次写未计入已处理，finalized_messages
+// 为 null。之后提交返回 WriterFailed。
 void test_write_failure(const std::filesystem::path& root) {
   const auto parent = root / "write-failure";
   reset_directory(parent);
@@ -1189,9 +1248,8 @@ void test_write_failure(const std::filesystem::path& root) {
   ChannelId channel = 0;
   CHECK_OK(recorder.register_channel(raw_channel("/failure"), channel));
 
-  // Park the writer in the first message's chunk write and queue all three messages
-  // before arming the failure. All submissions are therefore accepted, then the
-  // in-flight write fails and the remaining queued messages are dropped.
+  // 让写线程停在第一条消息的 chunk 写上，先把三条消息都排进队列，再打开失败
+  // 开关：所有提交都会成功，随后在途写失败，队列里剩余的消息被丢弃。
   gate->enable();
   GateRelease release(*gate);
   CHECK(recorder.submit_owned(channel, owned_message(sequence_payload(1), 1, 1)).ok());
@@ -1243,6 +1301,8 @@ void test_write_failure(const std::filesystem::path& root) {
         SubmitError::WriterFailed);
 }
 
+// stop 与写失败交错：Gate 卡住写入时先发起 stop，再注入失败，验证同一次收尾只
+// 发布一份 failed 清单，停止结果仍是 WriterFailure/Partial。
 void test_failure_while_stopping(const std::filesystem::path& root) {
   const auto parent = root / "failure-while-stopping";
   reset_directory(parent);
@@ -1285,6 +1345,9 @@ void test_failure_while_stopping(const std::filesystem::path& root) {
                    "rename:manifest.json.tmp->manifest.json") == 1);
 }
 
+// 消息都写完、容器开始收尾时 close 失败：数据卷必须保持 .partial，停止结果报
+// WriterFailure/finish；writer_processed 保留 2，但 finalized_messages 为 null，
+// 因为容器没有完成。失败意味着关闭失败被误报成 finalized。
 void test_finish_failure(const std::filesystem::path& root) {
   const auto parent = root / "finish-failure";
   reset_directory(parent);
@@ -1318,6 +1381,11 @@ void test_finish_failure(const std::filesystem::path& root) {
   CHECK(manifest.at("statistics").at("finalized_messages").is_null());
 }
 
+// sync 持久化模式：成功时 durability=Confirmed；数据卷 sync 失败时数据仍
+// finalized，但 durability=Failed 且 stop 带错误（清单照常发布，确认结果只在
+// stop 里）；会话目录 sync 失败发生在清单发布之后，同样必须上报。调用顺序必须
+// 是数据 sync → manifest.tmp sync → manifest rename → 会话目录 sync，保证清单
+// 不会先于数据持久化。
 void test_sync_modes(const std::filesystem::path& root) {
   const auto parent = root / "sync";
   reset_directory(parent);
@@ -1411,6 +1479,7 @@ void test_sync_modes(const std::filesystem::path& root) {
   }
 }
 
+// 按 LF 切分行；末尾缺少 LF 直接失败，因为旁路契约要求每行以 LF 结束。
 std::vector<std::string> timing_lines(const std::filesystem::path& path) {
   const auto text = read_file(path);
   std::vector<std::string> lines;
@@ -1426,6 +1495,11 @@ std::vector<std::string> timing_lines(const std::filesystem::path& path) {
   return lines;
 }
 
+// timing 旁路的生成规则：有 source_clock 或 PerMessage 缺发布时间时写一行；
+// ordinal 取写线程分配的物理 MCAP 顺序（不写行的消息也占号）；真实
+// publish_time 等于 log_time 不算回填；时钟字符串按 JSON 转义，uint64 极值
+// 保留十进制；与通道策略不符或非法的时钟提交返回 InvalidArgument。最后核对
+// row_count/sha256/state，以及完全不需要证据时不创建旁路文件。
 void test_timing_sidecar(const std::filesystem::path& root) {
   const auto parent = root / "timing";
   reset_directory(parent);
@@ -1453,7 +1527,7 @@ void test_timing_sidecar(const std::filesystem::path& root) {
   CHECK(recorder
             .submit_copy(mixed, MessageView{log0 + 1, std::nullopt, nullptr, 0, 0, std::nullopt})
             .ok());
-  // A genuine publish time equal to log_time is not a fallback on a per_message channel.
+  // per_message 通道上，真实发布时间恰好等于 log_time 时不算回填。
   CHECK(recorder
             .submit_copy(mixed, MessageView{log0 + 2, log0 + 2, nullptr, 0, 0, std::nullopt})
             .ok());
@@ -1511,7 +1585,7 @@ void test_timing_sidecar(const std::filesystem::path& root) {
   CHECK(row1.at("publish_time_fallback").as_bool());
   CHECK(row1.at("source_clock").is_null());
 
-  // The third mixed-channel message needed no row but still consumed ordinal 2.
+  // 第三条 mixed 消息无需写行，但仍占用了 ordinal 2。
   const auto row2 = parse_json(lines[2]);
   CHECK(row2.at("message_ordinal").as_u64() == 3);
   CHECK(row2.at("channel_id").as_u64() == 2);
@@ -1552,7 +1626,7 @@ void test_timing_sidecar(const std::filesystem::path& root) {
   CHECK(messages[2].publish_time == messages[2].log_time);
   CHECK(messages[3].publish_time == log0 + 3);
 
-  // No sidecar is created when no per-message evidence is required.
+  // 完全不需要逐条证据时不创建旁路文件。
   const auto none_parent = root / "timing-none";
   reset_directory(none_parent);
   Recorder plain(base_options(none_parent, "timing-none-session"));
@@ -1568,6 +1642,8 @@ void test_timing_sidecar(const std::filesystem::path& root) {
   CHECK(plain_manifest.at("files")[0].at("timing").is_null());
 }
 
+// 同进程内两个 Recorder 互不影响：一个注入写失败后变 Partial/failed，另一个
+// 照常落盘并 finalized。失败意味着存在跨实例共享状态，故障会扩散。
 void test_instances_are_isolated(const std::filesystem::path& root) {
   const auto parent = root / "instances";
   reset_directory(parent);
@@ -1590,8 +1666,8 @@ void test_instances_are_isolated(const std::filesystem::path& root) {
   CHECK_OK(failing.register_channel(raw_channel("/failing"), failing_channel));
   CHECK_OK(healthy.register_channel(raw_channel("/healthy"), healthy_channel));
 
-  // Queue both failing-instance messages before the first write fails. The healthy
-  // instance is independent and must be unaffected.
+  // 在第一次写失败前把失败实例的两条消息都排入队列；健康实例独立运行，不得
+  // 受影响。
   failing_gate->enable();
   GateRelease release(*failing_gate);
   CHECK(failing.submit_owned(failing_channel, owned_message(sequence_payload(1), 1, 1)).ok());
@@ -1624,6 +1700,8 @@ void test_instances_are_isolated(const std::filesystem::path& root) {
   CHECK(failing_manifest.at("statistics").at("finalized_messages").is_null());
 }
 
+// 析构仍在运行的 Recorder 必须完成 stop 并 join 写线程，留下 finalized 会话；
+// 失败意味着作用域退出会丢数据或泄漏线程。
 void test_destructor_finalizes(const std::filesystem::path& root) {
   const auto parent = root / "destructor";
   reset_directory(parent);
@@ -1641,6 +1719,9 @@ void test_destructor_finalizes(const std::filesystem::path& root) {
   CHECK(read_messages(session / "data_0000.mcap").size() == 1);
 }
 
+// 乱序时间与边界载荷：log_time 按提交顺序原样写入（不排序），所以文件首尾时间
+// 取最小/最大值而非第一条/最后一条；0 字节和二进制载荷原样保留；LogTimeOnly
+// 用 log_time 回填 publish_time。失败意味着写路径擅自排序、丢空消息或改写载荷。
 void test_out_of_order_and_edge_payloads(const std::filesystem::path& root) {
   const auto parent = root / "edge-payloads";
   reset_directory(parent);
@@ -1700,6 +1781,8 @@ void test_out_of_order_and_edge_payloads(const std::filesystem::path& root) {
   CHECK(manifest.at("statistics").at("finalized_messages").as_u64() == 5);
 }
 
+// 注册但从未使用的通道仍出现在清单 channels 中，且不影响数据卷写入。失败意味着
+// 清单从消息反推通道，会丢掉“已声明未使用”的通道。
 void test_unused_channel(const std::filesystem::path& root) {
   const auto parent = root / "unused-channel";
   reset_directory(parent);
@@ -1720,6 +1803,8 @@ void test_unused_channel(const std::filesystem::path& root) {
   CHECK(read_messages(session / "data_0000.mcap").size() == 1);
 }
 
+// 两个线程同时注册完全相同的通道描述：必须都成功并拿到同一个 ChannelId，清单里
+// 只有一条通道。失败意味着注册表在并发下重复分配 id。
 void test_concurrent_registration(const std::filesystem::path& root) {
   const auto parent = root / "concurrent-registration";
   reset_directory(parent);
@@ -1754,6 +1839,9 @@ void test_concurrent_registration(const std::filesystem::path& root) {
   CHECK(read_messages(session / "data_0000.mcap").size() == 1);
 }
 
+// 相同 session_id 的两个实例并发 start：目录独占创建必须恰好成功一个；失败方
+// 不得删除或改写成功方的目录，成功方 stop 后清单完整。失败意味着
+// create_directory_exclusive 与失败清理之间存在 TOCTOU。
 void test_concurrent_same_session(const std::filesystem::path& root) {
   const auto parent = root / "same-session";
   reset_directory(parent);
@@ -1785,6 +1873,9 @@ void test_concurrent_same_session(const std::filesystem::path& root) {
   CHECK(std::filesystem::exists(parent / "same-session" / "manifest.json"));
 }
 
+// stop 请求立即生效：写线程还卡在 sink 写里时，stop_async 立即返回未完成的
+// future，新提交立刻变成 Stopped 并计入 rejected；释放 Gate 后正在写的那条消息
+// 仍会完成并 finalized。失败意味着 stop 被长写阻塞或丢掉在途消息。
 void test_stop_while_parked(const std::filesystem::path& root) {
   const auto parent = root / "stop-parked";
   reset_directory(parent);
@@ -1821,6 +1912,9 @@ void test_stop_while_parked(const std::filesystem::path& root) {
   CHECK(manifest.at("statistics").at("finalized_messages").as_u64() == 1);
 }
 
+// 启动两步失败：写配置失败、打开数据卷失败。两者都必须删除刚创建的会话目录，
+// 让同一 id 可以重试；之后 stop 报 StartFailure/Unknown，提交返回 Stopped。
+// 失败意味着失败的启动留下空目录，永久占用 session_id。
 void test_start_failure_cleanup(const std::filesystem::path& root) {
   {
     const auto parent = root / "start-failure" / "config";
@@ -1861,6 +1955,9 @@ void test_start_failure_cleanup(const std::filesystem::path& root) {
   }
 }
 
+// 数据已 finalized 后的清单发布失败：写 manifest.tmp 失败时不留临时文件，rename
+// 失败时保留 .tmp 供诊断。两种情况数据卷都必须已 finalized，停止原因为
+// PublishFailure，operation 指明失败步骤（write_manifest/rename_manifest）。
 void test_manifest_publication_failure(const std::filesystem::path& root) {
   {
     const auto parent = root / "manifest-failure" / "write";
@@ -1917,6 +2014,9 @@ void test_manifest_publication_failure(const std::filesystem::path& root) {
   }
 }
 
+// 第 2 行 timing 追加失败：MCAP 已完整写入 2 条消息，旁路保留 1 行并停在
+// .partial，整场会话 state=failed；诊断 timing_io_error 带失败消息的 log_time 和
+// topic。失败意味着时间证据损坏被隐藏，或反过来丢弃已完整的 MCAP。
 void test_timing_failure(const std::filesystem::path& root) {
   const auto parent = root / "timing-failure";
   reset_directory(parent);
@@ -1987,6 +2087,9 @@ void test_timing_failure(const std::filesystem::path& root) {
   CHECK(found_timing_error);
 }
 
+// 收尾期 timing 失败：close 失败时旁路留在 .partial，摘要按部分内容计算；rename
+// 失败时数据卷仍 finalized，但清单引用 .partial，停止原因为 PublishFailure/rename。
+// 两者都要求会话 failed 且数据不丢。
 void test_timing_close_and_rename_failure(const std::filesystem::path& root) {
   {
     const auto parent = root / "timing-close-failure";
@@ -2073,6 +2176,9 @@ void test_timing_close_and_rename_failure(const std::filesystem::path& root) {
   }
 }
 
+// 旁路已成功 rename 后计算 sha256 失败：路径指向 final 文件、row_count 已知，
+// 但 sha256=null、state=unknown，会话 failed。失败意味着缺少摘要时静默丢证据或
+// 谎报 finalized。
 void test_timing_hash_failure(const std::filesystem::path& root) {
   const auto parent = root / "timing-hash-failure";
   reset_directory(parent);
@@ -2106,6 +2212,9 @@ void test_timing_hash_failure(const std::filesystem::path& root) {
   CHECK(timing.at("state").as_string() == "unknown");
 }
 
+// 黄金用例：与 session-v1 契约的 01-finalized 夹具逐字节比对 timing 旁路，并核对
+// 摘要与夹具清单一致。失败意味着行渲染（字段顺序、转义、换行）漂移，会破坏已
+// 发布的 v1 磁盘契约。
 void test_timing_fixture(const std::filesystem::path& root,
                          const std::filesystem::path& fixture_root) {
   const auto parent = root / "timing-fixture";
@@ -2144,6 +2253,9 @@ void test_timing_fixture(const std::filesystem::path& root,
         fixture_manifest.at("files")[0].at("timing").at("sha256").as_string());
 }
 
+// 统计冻结边界：在 sync_file 处暂停收尾，使 stop 进行中的窗口可确定地打开；此时
+// 提交返回 Stopped，但不能出现在已发布统计里（accepted/rejected 不变）。失败
+// 意味着清单数字在渲染后仍会变化，或冻结后的提交被计入。
 void test_stats_freeze(const std::filesystem::path& root) {
   const auto parent = root / "stats-freeze";
   reset_directory(parent);
@@ -2184,6 +2296,10 @@ void test_stats_freeze(const std::filesystem::path& root) {
   CHECK(read_messages(session / "data_0000.mcap").size() == 1);
 }
 
+// 逐个 sync 目标注入失败（config、manifest.tmp、timing 旁路、会话目录、父目录），
+// 验证错误的 operation/path 归属，且失败后仍发布清单使数据可恢复。正常路径还要
+// 验证完整顺序：data → timing → config → manifest.tmp → rename → 会话目录 →
+// 父目录；创建会话时的父目录 sync 与发布后的父目录 sync 是两次不同调用。
 void test_sync_targets(const std::filesystem::path& root) {
   const auto parent_root = root / "sync-targets";
   reset_directory(parent_root);
@@ -2302,7 +2418,7 @@ void test_sync_targets(const std::filesystem::path& root) {
     file_system->on_sync_directory = [absolute_parent, parent_syncs](
                                           const std::filesystem::path& path) {
       if (path == absolute_parent && parent_syncs->fetch_add(1) + 1 == 2) {
-        // The first parent sync happens at session creation; fail the post-publish one.
+        // 第一次父目录 sync 发生在创建会话时；这里让发布后的第二次失败。
         throw std::runtime_error("injected parent sync failure");
       }
     };
@@ -2341,18 +2457,22 @@ void test_sync_targets(const std::filesystem::path& root) {
   }
 }
 
+// sha256_hex 的已知答案：空串、abc、64 字节跨块输入。摘要错误会让清单和 timing
+// 的 sha256 全部失真。
 void test_sha256_vectors() {
   CHECK(robot_mcap::sha256_hex("") ==
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   CHECK(robot_mcap::sha256_hex("abc") ==
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  // Multi-block input: exercises state chaining and padding past one block.
+  // 跨块输入：覆盖状态衔接和跨块的 padding。
   CHECK(robot_mcap::sha256_hex(std::string(64, 'a')) ==
         "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
 }
 
 }  // namespace
 
+// 用例按固定顺序串行执行，共用 argv[1] 下的 recorder_lifecycle 根目录；任一步
+// 抛异常即停止并返回 1。夹具目录可选：未提供时跳过黄金用例，便于单独运行调试。
 int main(int argc, char** argv) {
   try {
     if (argc != 2 && argc != 3) {

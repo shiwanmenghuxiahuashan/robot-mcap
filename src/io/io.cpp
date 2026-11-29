@@ -1,3 +1,7 @@
+// 操作系统文件边界的唯一实现：OutputSink、FileSystem、write_file 和 sha256_hex。
+// recorder 与 session 只通过 include/robot_mcap/io.hpp 使用这些能力；
+// 本文件是核心代码里唯一直接调用 POSIX 或 Win32 文件 API 的地方。
+// 线程模型：调用方串行化调用（见 io.hpp），实现不加锁。
 #include "robot_mcap/io.hpp"
 
 #include "common/sha256.hpp"
@@ -22,6 +26,8 @@
 namespace robot_mcap {
 namespace {
 
+// 只读打开输入文件。Windows 用宽字符路径避免非 ASCII 路径失效；
+// 错误码来源不同：_wfopen_s 直接返回 errno_t，POSIX 用 errno。
 std::FILE *open_read(const std::filesystem::path &path) {
 #ifdef _WIN32
   std::FILE *file = nullptr;
@@ -39,12 +45,17 @@ std::FILE *open_read(const std::filesystem::path &path) {
 #endif
 }
 
+// 基于 stdio 的 OutputSink：写入先进 FILE* 缓冲，close() 时 fclose 并把缓冲
+// 交给操作系统；fsync 级别的持久化由 NativeFileSystem::sync_file 另行完成。
 class NativeOutputSink final : public OutputSink {
 public:
   NativeOutputSink() = default;
   ~NativeOutputSink() override { abandon(); }
 
   void open_exclusive(const std::filesystem::path &path) {
+    // "wbx" 是独占创建：目标已存在时失败，不会截断旧文件。
+    // 这是会话产物不被覆盖的底层保证，没有独立的 exists() 预检查，避免 TOCTOU。
+    // Windows 走 _wfopen_s 宽字符路径，错误为 errno_t；POSIX 用 fopen + errno。
 #ifdef _WIN32
     const int error = _wfopen_s(&file_, path.c_str(), L"wbx");
 #else
@@ -60,6 +71,7 @@ public:
     if (size == 0) {
       return;
     }
+    // fwrite 返回成功写入的元素个数；短写按错误处理，只有全部写入才累计 size_。
     if (std::fwrite(data, 1, size, file_) != size) {
       throw std::system_error(errno, std::generic_category(), "write output");
     }
@@ -67,12 +79,14 @@ public:
   }
 
   void flush() override {
+    // fflush 只把 stdio 缓冲交给操作系统，不等于落盘。
     if (std::fflush(file_) != 0) {
       throw std::system_error(errno, std::generic_category(), "flush output");
     }
   }
 
   void close() override {
+    // 成功返回后 sink 不可再用。fclose 失败时 file_ 已置空，不会在析构时重试。
     std::FILE *file = std::exchange(file_, nullptr);
     if (file && std::fclose(file) != 0) {
       throw std::system_error(errno, std::generic_category(), "close output");
@@ -80,11 +94,13 @@ public:
   }
 
   void abandon() noexcept override {
+    // 析构与失败清理用：忽略 fclose 错误，因为这里无法向外报告。
     if (file_) {
       std::fclose(std::exchange(file_, nullptr));
     }
   }
 
+  // 已交给 stdio 的字节数；可能仍在用户态缓冲里，不代表磁盘上的大小。
   std::uint64_t size() const override { return size_; }
 
 private:
@@ -92,6 +108,8 @@ private:
   std::uint64_t size_ = 0;
 };
 
+// 原生 FileSystem 实现。所有失败都以 std::system_error 抛出；
+// Windows 分支用 CRT errno 或 GetLastError，POSIX 分支统一用 errno。
 class NativeFileSystem final : public FileSystem {
 public:
   std::unique_ptr<OutputSink>
@@ -102,7 +120,11 @@ public:
   }
 
   void sync_file(const std::filesystem::path &path) override {
+    // 按路径重新打开文件再同步，而不是复用 sink 的 FILE*；
+    // 调用方必须先 flush/close 对应 sink，否则 stdio 里的字节不在本次同步范围内。
+    // 两个分支都在 close 之前保存错误码，因为 close 可能覆盖 errno。
 #ifdef _WIN32
+    // _commit 是 CRT 层同步；错误码来自 errno，不是 GetLastError。
     const int descriptor = _wopen(path.c_str(), _O_RDWR | _O_BINARY);
     if (descriptor < 0) {
       throw std::system_error(errno, std::generic_category(), "open for sync");
@@ -114,6 +136,7 @@ public:
       throw std::system_error(error, std::generic_category(), "sync file");
     }
 #else
+    // O_CLOEXEC 防止描述符泄漏给子进程。
     const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (descriptor < 0) {
       throw std::system_error(errno, std::generic_category(), "open for sync");
@@ -129,9 +152,12 @@ public:
 
   void sync_directory(const std::filesystem::path &path) override {
 #ifdef _WIN32
-    // FlushFileBuffers on a directory handle is the closest Windows equivalent.
-    // Some filesystems reject it; surface that as a durability failure rather
-    // than silently reporting success.
+    // Windows 没有 fsync 目录的直接等价物。用 FILE_FLAG_BACKUP_SEMANTICS
+    // 打开目录句柄后 FlushFileBuffers，是最接近的语义。
+    // 注意：FlushFileBuffers 要求句柄有写权限，这里只请求 FILE_READ_ATTRIBUTES，
+    // 本机实测返回 ERROR_ACCESS_DENIED(5)；改为 GENERIC_WRITE 后同一调用成功。
+    // 所以当前 Windows 上 Sync 模式会恒定失败。部分文件系统也会拒绝该操作；
+    // 这里按持久化失败上报，而不是静默当作成功。
     const HANDLE handle = CreateFileW(
         path.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -149,6 +175,7 @@ public:
     }
     CloseHandle(handle);
 #else
+    // O_DIRECTORY 保证打开的是目录；O_RDONLY 的目录描述符同样可以 fsync。
     const int descriptor =
         ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (descriptor < 0) {
@@ -166,22 +193,30 @@ public:
 
   void rename(const std::filesystem::path &from,
               const std::filesystem::path &to) override {
+    // 发布步骤：同一目录内 rename，调用方只把成功返回视为发布完成。
+    // POSIX 上是原子替换；Windows 由 std::filesystem 转调系统 API，失败抛
+    // std::system_error。
     std::filesystem::rename(from, to);
   }
 
   void remove(const std::filesystem::path &path) noexcept override {
+    // 尽力删除：错误被忽略（可能已不存在，或被其他进程占用），这是 noexcept 接口的一部分。
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
   }
 
   std::uint64_t file_size(const std::filesystem::path &path) override {
+    // 文件不存在或不可访问时抛 std::filesystem_error。
     return std::filesystem::file_size(path);
   }
 
   std::string file_sha256(const std::filesystem::path &path) override {
+    // 流式读取整个文件计算 SHA-256，内存占用固定为 64 KiB。
+    // 读到的是调用时刻磁盘上的内容：调用方应等对应 sink 关闭后再调用。
     std::FILE *file = open_read(path);
     detail::Sha256 digest;
     std::vector<std::byte> buffer(64 * 1024);
+    // 读循环抛异常时也要释放 FILE*，所以用 try/catch 包住。
     try {
       for (;;) {
         const auto read = std::fread(buffer.data(), 1, buffer.size(), file);
@@ -189,6 +224,7 @@ public:
           digest.update(buffer.data(), read);
         }
         if (read < buffer.size()) {
+          // 短读表示已到 EOF 或出错；只有 ferror 才算失败。
           if (std::ferror(file) != 0) {
             throw std::system_error(errno, std::generic_category(),
                                     "read input");
@@ -207,10 +243,13 @@ public:
   }
 
   void create_directories(const std::filesystem::path &path) override {
+    // 递归创建，已存在视为成功；其他错误抛 std::filesystem_error。
     std::filesystem::create_directories(path);
   }
 
   bool create_directory_exclusive(const std::filesystem::path &path) override {
+    // 只创建单层目录（父目录必须已存在），已存在返回 false 而不是抛异常；
+    // 权限不足等其他错误仍然抛 std::filesystem_error，由调用方区分。
     return std::filesystem::create_directory(path);
   }
 };
@@ -218,12 +257,17 @@ public:
 } // namespace
 
 std::shared_ptr<FileSystem> native_file_system() {
+  // 进程内共享的单例，按需初始化。C++11 起函数内静态变量的初始化是线程安全的；
+  // 测试通过 FileOptions::file_system 注入替身，而不是替换这个实例。
   static const auto instance = std::make_shared<NativeFileSystem>();
   return instance;
 }
 
 void write_file(FileSystem &file_system, const std::filesystem::path &path,
                 std::string_view bytes) {
+  // 独占创建目标文件，写入全部字节并 close()。
+  // 任一步失败都会 abandon()、尽力删除半成品，再把原异常抛给调用方；
+  // remove() 吞掉删除错误，所以失败后磁盘上仍可能留下文件。
   auto sink = file_system.create_exclusive(path);
   try {
     if (!bytes.empty()) {
@@ -239,6 +283,7 @@ void write_file(FileSystem &file_system, const std::filesystem::path &path,
 }
 
 std::string sha256_hex(std::string_view data) {
+  // 返回 64 个小写十六进制字符，与清单里的 sha256 字段格式一致。
   return detail::sha256_hex(data);
 }
 

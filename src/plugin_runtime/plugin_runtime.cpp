@@ -13,6 +13,12 @@
 #include <utility>
 #include <vector>
 
+// PluginRuntime 的实现：插件创建与校验、依赖排序、apply/activate、四阶段关闭
+// 和原生模块卸载。运行时自身不加锁，宿主负责串行化 start()/stop()；插件可以
+// 拥有自己的线程，但必须在 stop/wait 阶段停下并被 join。
+// 关键顺序：先全部 apply 再全部 activate；关闭按依赖逆序分四阶段执行；
+// 插件对象先于原生模块销毁；服务表最后清空。
+
 namespace robot_mcap {
 namespace {
 
@@ -23,6 +29,9 @@ Status error(const char* operation, std::string detail) {
 }  // namespace
 
 struct PluginRuntime::Impl {
+  // 一个被选中的插件及其装配状态。descriptor 是副本，Context 持有指向它的
+  // 指针，Record 放在 unique_ptr 里因此地址稳定；scope 在 apply 前创建，
+  // applied 记录 apply 是否完成（关闭路径按 initialized_order 判断，不读它）。
   struct Record {
     std::string requested_id;
     std::shared_ptr<IPlugin> plugin;
@@ -32,15 +41,22 @@ struct PluginRuntime::Impl {
     bool applied = false;
   };
 
+  // 服务表与 RegistrationHandle 共享所有权；表项撤销后，已取出的 shared_ptr
+  // 仍保活服务对象。
   std::shared_ptr<detail::ServiceRegistry> registry =
       std::make_shared<detail::ServiceRegistry>();
+  // 插件 id 到工厂。只允许在 start() 前添加；运行时不清理，因为一次性使用。
   std::unordered_map<std::string, PluginFactory> factories;
-  // 原生模块句柄由运行时持有。最后一个由它创建的对象销毁后才卸载。
+  // 原生模块句柄由运行时持有。最后一个由它创建的对象销毁后才卸载；插件对象的
+  // 删除器也持有模块 shared_ptr，顺序由 shutdown() 显式保证。
   std::vector<std::shared_ptr<detail::NativeModule>> modules;
+  // 按选择顺序保存所有已创建的插件，包括未成功 apply 的，用于统一销毁。
   std::vector<std::unique_ptr<Record>> records;
   // 依赖（初始化）顺序中的记录。关闭和销毁都逆序遍历这个列表；
-  // 选择顺序不能代替它。
+  // 选择顺序不能代替它。创建或校验失败、未进入 apply 的记录不在其中。
   std::vector<Record*> initialized_order;
+  // 一次性状态机：Created -> Running 或 Stopped。启动失败直接进入 Stopped，
+  // 并把失败缓存进 stop_result，之后 stop() 返回同一份结果。
   RuntimeState state = RuntimeState::Created;
   Status start_error;
   RuntimeStopResult stop_result;
@@ -55,6 +71,8 @@ struct PluginRuntime::Impl {
 
 namespace {
 
+// 汇总关闭错误：第一个错误成为 result.error，全部错误按发生顺序保留；
+// 单个动作失败不阻止后续动作。
 void append_cleanup(RuntimeStopResult& result, std::vector<Status> errors) {
   for (auto& status : errors) {
     if (status.ok()) {
@@ -70,10 +88,12 @@ void append_cleanup(RuntimeStopResult& result, std::vector<Status> errors) {
 }  // namespace
 
 Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
+  // 一次性运行时：成功启动、启动失败或已经停止后都不允许再次 start()。
   if (state != RuntimeState::Created) {
     return error("plugin_runtime", "runtime has already been started");
   }
 
+  // 在创建任何插件之前拒绝重复选择，避免同一插件被实例化两次、服务键冲突。
   std::set<std::string> selected;
   for (const auto& id : plugin_ids) {
     if (!selected.insert(id).second) {
@@ -83,10 +103,12 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
   }
 
   try {
+    // 创建阶段只做构造、describe() 和描述符校验；任何失败都回滚已创建的记录。
     records.reserve(plugin_ids.size());
     for (const auto& id : plugin_ids) {
       const auto factory = factories.find(id);
       if (factory == factories.end()) {
+        // 未知 id 说明宿主选择与注册不一致；返回的失败会触发回滚。
         return fail_start(error("plugin_runtime", "plugin factory not found: " + id), {});
       }
       auto created = std::make_unique<Record>();
@@ -97,22 +119,27 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
         return fail_start(
             error("plugin_runtime", "plugin factory returned null: " + id), {});
       }
-      // 先放进 records 再做校验，确保失败时插件对象先于原生模块销毁。
+      // 先放进 records 再做校验，确保 describe() 或校验失败时插件对象仍由
+      // 运行时销毁，且早于原生模块卸载。
       records.push_back(std::move(created));
       Record& record = *records.back();
       record.descriptor = record.plugin->describe();
+      // 工厂注册 id 与 describe() 自报 id 必须一致，否则服务归属和依赖边
+      // 会指向错误的插件。
       if (record.descriptor.id != id) {
         return fail_start(
             error("plugin_runtime",
                   "plugin " + id + " described itself as " + record.descriptor.id),
             {});
       }
+      // 描述符结构错误在任何 apply 之前统一拒绝，错误形式一致且可诊断。
       const Status valid = detail::validate_descriptor(record.descriptor);
       if (!valid.ok()) {
         return fail_start(valid, {});
       }
     }
   } catch (const std::exception& exception) {
+    // 构造或 describe() 抛出的异常转换为 Status，并回滚已创建的插件。
     return fail_start(
         error("plugin_runtime", std::string("plugin creation failed: ") + exception.what()),
         {});
@@ -127,6 +154,7 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
   for (const auto& record : records) {
     descriptors.push_back(record->descriptor);
   }
+  // 快照只包含 start() 前绑定的宿主服务；插件服务此刻还只在描述符里，尚未注册。
   std::vector<detail::ServiceAvailability> host_services;
   for (const auto& snapshot : registry->snapshot()) {
     host_services.push_back({snapshot.service, snapshot.name, snapshot.provider,
@@ -142,11 +170,16 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
   initialized.reserve(records.size());
   for (const std::size_t index : order) {
     auto& record = records[index];
+    // 每个插件一个 Scope 和一个 Context；Context 指向 record->descriptor，
+    // 该对象地址在 records 中保持稳定。
     record->scope = std::make_unique<Scope>();
     record->context = std::unique_ptr<Context>(new Context(registry, record->descriptor));
+    // 插件在 apply() 中注册服务和资源；所有资源必须挂到 Scope 或服务句柄，
+    // 否则这次调用失败时没有回滚入口。
     try {
       record->plugin->apply(*record->context, *record->scope);
     } catch (const std::exception& exception) {
+      // apply 抛异常前可能已创建线程或注册服务，把该记录也交给关闭流程。
       initialized.push_back(record.get());
       return fail_start(
           error("plugin_runtime",
@@ -159,7 +192,9 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
                 "plugin " + record->descriptor.id + " apply failed"),
           initialized);
     }
-    // 提供者声明的服务必须真的注册成功，依赖者才能开始 apply。
+    // 提供者声明的服务必须真的注册成功，依赖者才能开始 apply。只认 provider
+    // 和 version 都匹配的注册：插件可能丢弃句柄或提供旧版本，依赖者不能看到
+    // 半成品服务。
     for (const auto& provision : record->descriptor.provides) {
       const auto lookup = registry->find(provision.service);
       if (!lookup || lookup->provider != record->descriptor.id ||
@@ -173,11 +208,15 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
       }
     }
     record->applied = true;
+    // 记录已成功 apply 的插件；后续 activate 失败时这份列表就是回滚范围。
     initialized.push_back(record.get());
   }
+  // 保存解析顺序；stop() 和层叠销毁都逆序使用它。
   initialized_order = initialized;
 
-  // 所有插件完成 apply 后才进入 activate，数据源只在此后开始生产。
+  // 所有插件完成 apply 后才进入 activate，数据源只在此后开始生产。activate
+  // 失败时 initialized 已包含全部 apply 过的插件（含尚未 activate 的），
+  // 关闭阶段统一停止，保证 apply 阶段创建的资源也被释放。
   for (const std::size_t index : order) {
     auto& record = records[index];
     try {
@@ -203,10 +242,13 @@ Status PluginRuntime::Impl::start(const std::vector<std::string>& plugin_ids) {
     }
   }
 
+  // 全部 activate 成功后才对外可见 Running；此前任何失败都已进入 Stopped。
   state = RuntimeState::Running;
   return {};
 }
 
+// 启动失败的统一出口：先设置回滚范围，再执行四阶段关闭，最后把失败缓存进
+// stop_result。stop_called=true 让之后显式的 stop() 返回同一份结果，不重复关闭。
 Status PluginRuntime::Impl::fail_start(const Status& failure,
                                        std::vector<Record*> initialized) {
   initialized_order = initialized;
@@ -222,7 +264,10 @@ Status PluginRuntime::Impl::fail_start(const Status& failure,
 RuntimeStopResult PluginRuntime::Impl::shutdown(const std::vector<Record*>& initialized) {
   RuntimeStopResult result;
   // 四个阶段都逆序执行：先停止生产，再等待在途工作，然后完成写入，
-  // 最后清理资源和注册句柄。
+  // 最后清理资源和注册句柄。阶段不能合并：wait 必须在所有插件的 stop 之后，
+  // finalize（Recorder::stop 完成写入）必须在所有 wait 之后。
+  // 逆序保证依赖者先关闭：A 依赖 B 时 A 后初始化，先停 A 再停 B，A 的线程
+  // 不会访问已经关闭的 B。
   for (auto record = initialized.rbegin(); record != initialized.rend(); ++record) {
     append_cleanup(result, (*record)->scope->run_stop((*record)->descriptor.id));
   }
@@ -236,20 +281,25 @@ RuntimeStopResult PluginRuntime::Impl::shutdown(const std::vector<Record*>& init
     append_cleanup(result, (*record)->scope->release((*record)->descriptor.id));
   }
 
-  // 插件可能漏撤销自己提供的服务。在销毁插件对象和卸载原生模块之前
-  // 统一清掉，防止注册表继续持有模块内的对象。
+  // 插件可能漏撤销自己提供的服务。在销毁插件对象和卸载原生模块之前统一
+  // 清掉：服务对象可能由模块代码实现，必须在模块仍然加载时销毁。
   for (const auto& record : records) {
     registry->revoke_provider(record->descriptor.id);
   }
 
+  // 先销毁插件对象再卸载模块：插件析构可能调用模块内代码，删除器也会调用
+  // module().destroy。
   destroy_all();
 
   for (const auto& module : modules) {
+    // 卸载失败记入 cleanup_errors，但继续卸载其余模块，尽可能释放资源。
     const Status unloaded = module->unload();
     if (!unloaded.ok()) {
       append_cleanup(result, {unloaded});
     }
   }
+  // 清空模块引用；插件删除器可能仍持有 NativeModule，最后一个引用释放时才
+  // 执行其析构。此时表里只剩宿主服务，clear() 不影响插件模块。
   modules.clear();
   registry->clear();
   return result;
@@ -257,12 +307,15 @@ RuntimeStopResult PluginRuntime::Impl::shutdown(const std::vector<Record*>& init
 
 void PluginRuntime::Impl::destroy_all() {
   // 按初始化顺序的逆序销毁插件。原生插件的删除器持有模块引用，
-  // 因此模块会一直存活到最后一个对象销毁。
+  // 因此 NativeModule 对象会一直存活到最后一个插件对象销毁。
+  // 先销毁进入过 apply 的插件，再处理构造或校验阶段失败、从未 apply 的记录：
+  // 后者没有依赖关系，按创建逆序销毁即可。
   std::set<Record*> ordered(initialized_order.begin(), initialized_order.end());
   for (auto record = initialized_order.rbegin(); record != initialized_order.rend();
        ++record) {
     (*record)->plugin.reset();
   }
+  // records 中不在初始化顺序里的插件没有参与依赖装配，单独逆序销毁。
   for (auto record = records.rbegin(); record != records.rend(); ++record) {
     if (ordered.find(record->get()) == ordered.end()) {
       (*record)->plugin.reset();
@@ -273,17 +326,20 @@ void PluginRuntime::Impl::destroy_all() {
 }
 
 RuntimeStopResult PluginRuntime::Impl::stop() {
+  // start() 之前调用 stop() 返回错误但不消费运行时，宿主之后仍可以 start()。
   if (state == RuntimeState::Created) {
     RuntimeStopResult result;
     result.error = error("plugin_runtime", "runtime has not been started");
     return result;
   }
+  // 幂等：失败的启动或已完成的停止都返回缓存结果，包括 cleanup_errors。
   if (stop_called) {
     return stop_result;
   }
   std::vector<Record*> initialized = initialized_order;
   if (initialized.empty() && !records.empty()) {
-    // 部分初始化失败时的兜底。正常路径总会设置 initialized_order。
+    // 部分初始化失败时的兜底。正常路径总会设置 initialized_order；这里只
+    // 收集已经有 Scope 的记录，避免碰未完成 apply 的对象。
     initialized.reserve(records.size());
     for (const auto& record : records) {
       if (record->scope) {
@@ -299,6 +355,8 @@ RuntimeStopResult PluginRuntime::Impl::stop() {
 
 PluginRuntime::PluginRuntime() : impl_(std::make_unique<Impl>()) {}
 
+// 只有在 Running 时才补一次 stop；启动失败已完成回滚，Created 表示从未启动。
+// 析构吞掉异常，不能向外抛。
 PluginRuntime::~PluginRuntime() {
   if (impl_ && impl_->state == RuntimeState::Running) {
     try {
@@ -308,6 +366,8 @@ PluginRuntime::~PluginRuntime() {
   }
 }
 
+// 宿主服务只能在 start() 前绑定。provider 固定为 "host"，重复 service 由
+// ServiceRegistry 拒绝。
 Status PluginRuntime::bind_host_service_erased(std::string service, std::string name,
                                                int version,
                                                std::shared_ptr<void> object) {
@@ -318,6 +378,7 @@ Status PluginRuntime::bind_host_service_erased(std::string service, std::string 
                                std::move(object));
 }
 
+// 工厂只能在 Created 阶段添加；空 id、空工厂和重复 id 都在覆盖前拒绝。
 Status PluginRuntime::add_plugin_factory(std::string plugin_id, PluginFactory factory) {
   if (impl_->state != RuntimeState::Created) {
     return error("plugin_runtime", "plugin factories must be added before start()");
@@ -332,6 +393,8 @@ Status PluginRuntime::add_plugin_factory(std::string plugin_id, PluginFactory fa
   return {};
 }
 
+// 加载原生模块并注册它的工厂。模块句柄保存在 Impl::modules，stop() 时统一
+// 卸载；失败时不留下未注册的句柄。
 Status PluginRuntime::load_plugin_module(const std::filesystem::path& module_path) {
   if (impl_->state != RuntimeState::Created) {
     return error("plugin_runtime", "plugin modules must be loaded before start()");
@@ -352,13 +415,15 @@ Status PluginRuntime::load_plugin_module(const std::filesystem::path& module_pat
     if (plugin == nullptr) {
       throw std::runtime_error("native plugin create returned null");
     }
-    // 删除器持有模块引用，保证插件对象销毁前模块仍然加载。
+    // 删除器持有模块引用，保证 NativeModule 对象活到插件对象销毁之后；
+    // 实际卸载时机由 shutdown() 的 destroy_all -> unload 顺序保证。
     return std::shared_ptr<IPlugin>(plugin, [native](IPlugin* value) {
       native->module().destroy(value);
     });
   };
   const Status added = add_plugin_factory(plugin_id, std::move(factory));
   if (!added.ok()) {
+    // 重复 id 时卸载刚加载的模块，不留下来路不明的句柄。
     native->unload();
     return added;
   }

@@ -1,3 +1,8 @@
+// 核心录制 benchmark：直接驱动 Recorder、RecordingFlow 和上游 reader，逐场景输出
+// 一行 CSV。只在 ROBOT_MCAP_BUILD_BENCHMARKS 时构建，由 benchmarks/README.md 的流程
+// 手动运行，不参与测试。单次进程只产出一份测量，日常运行只证明功能正确（读回不符
+// 会抛异常）；性能基线要求同一机器、Release 构建、每场景跑 5 次取中位数和 min/max。
+// 数字只在同一环境内做回归比较，跨机器或跨文件系统不可比。
 #include "robot_mcap/plugin_runtime.hpp"
 #include "robot_mcap/recorder.hpp"
 #include "robot_mcap/recording_flow.hpp"
@@ -20,6 +25,8 @@
 #include <utility>
 #include <vector>
 
+// build_type 由 CMake 以 $<CONFIG> 注入，单配置生成器下就是 CMAKE_BUILD_TYPE。
+// 输出头里的 build_type 不是 Release 时，这一轮数字不进基线（README 口径）。
 #ifndef ROBOT_MCAP_BENCH_BUILD_TYPE
 #define ROBOT_MCAP_BENCH_BUILD_TYPE "unknown"
 #endif
@@ -47,14 +54,22 @@ constexpr std::size_t kSmallPayload = 1024;
 constexpr std::size_t kLargePayload = 64 * 1024;
 constexpr std::size_t kOverloadPayload = 1024 * 1024;
 constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+// 队列预算是排队中的 payload 字节上限，不含正在写入的那一条（见 RecorderOptions）。
+// 吞吐场景的预算都大于该场景总载荷，保证 submit 一路被接受，数字反映吞吐而不是
+// 过载拒绝；overload 相反，1 MiB 预算故意小于 1000 × 1 MiB 的提交量。改消息数或
+// 载荷时要重算这几个预算，否则场景语义会悄悄变成过载测试。
 constexpr std::uint64_t kSmallQueue = 32 * kMiB;
 constexpr std::uint64_t kLargeQueue = 80 * kMiB;
 constexpr std::uint64_t kRuntimeQueue = 16 * kMiB;
 constexpr std::uint64_t kSyncQueue = 4 * kMiB;
 constexpr std::uint64_t kOverloadQueue = 1 * kMiB;
+// 合成时间轴：从 1 s 起每条 +1 ms，只保证 log_time 有序、可复现。它不模拟真实
+// 采集节奏，也不参与速率计算；速率只按循环实际耗时算。
 constexpr std::uint64_t kStartLogTimeNs = 1'000'000'000;
 constexpr std::uint64_t kLogTimeStepNs = 1'000'000;
 
+// 一个场景的完整测量。submit_* 只覆盖提交循环，stop_* 只覆盖收尾，e2e 是两段
+// 之和；读回校验和文件大小在计时之外。
 struct Measurement {
   std::string scenario;
   std::uint64_t payload_bytes = 0;
@@ -67,10 +82,12 @@ struct Measurement {
   std::uint64_t rejected = 0;
   std::uint64_t read_back = 0;
   bool verified = false;
-  // owned 的提交阶段只做队列转移；overload 大多是拒绝。两者的吞吐数字都不能
-  // 当成载荷吞吐，端到端列才是落盘吞吐。
+  // owned 的提交阶段只做队列转移，overload 大多是拒绝，两者的 submit 吞吐都不是
+  // 载荷吞吐；对应列打印 `-` 而不是 0，防止被当成零吞吐参与比较。owned 行看 e2e，
+  // overload 只看 accepted/rejected 和延迟。
   bool submit_throughput_meaningful = true;
   bool e2e_throughput_meaningful = true;
+  // 逐条提交延迟；runtime 和 replay 场景不填，CSV 的 p50/p95/p99 因此打印 `-`。
   std::vector<std::uint64_t> submit_latency_ns;
 };
 
@@ -87,6 +104,7 @@ double mib_per_second(std::uint64_t bytes, std::uint64_t ns) {
          (static_cast<double>(ns) / 1e9);
 }
 
+// 取排序后 floor(fraction * (n - 1)) 处的值，不做插值；样本少时 p99 接近最大值。
 std::uint64_t percentile(std::vector<std::uint64_t> values, double fraction) {
   if (values.empty()) {
     return 0;
@@ -126,6 +144,8 @@ void check_submit(const robot_mcap::SubmitResult& result) {
   }
 }
 
+// 所有场景共用一个合成通道。PerMessage 策略且每条都带 publish_time，因此不会写
+// 时间旁路文件，各场景的写路径开销保持一致。
 robot_mcap::SchemaSpec bench_schema() {
   return {"robot_mcap_test/MockTelemetry", "ros2msg",
           "uint32 sequence\nuint8[] payload\n"};
@@ -182,6 +202,8 @@ void print_row(const Measurement& measurement) {
             << '\n';
 }
 
+// 直接录制场景。载荷在计时循环前生成好，所以 submit 列不含载荷分配；读回校验在
+// stop 之后、所有计时之外。sync 场景额外要求 stop 返回已确认的持久化。
 Measurement record_direct(const std::filesystem::path& root, const std::string& name,
                           std::uint32_t messages, std::size_t payload_bytes,
                           std::uint64_t queue_bytes, bool owned,
@@ -215,6 +237,8 @@ Measurement record_direct(const std::filesystem::path& root, const std::string& 
   measurement.submit_throughput_meaningful = !owned;
   measurement.submit_latency_ns.reserve(messages);
 
+  // 每条消息前后各取一次 steady_clock。owned 只移动 vector，交接成本接近计时
+  // 开销下限，所以 owned 的 p50 不用于回归判断（README 口径）。
   const auto submit_start = Clock::now();
   for (std::uint32_t sequence = 0; sequence < messages; ++sequence) {
     const auto message_start = Clock::now();
@@ -238,6 +262,9 @@ Measurement record_direct(const std::filesystem::path& root, const std::string& 
   }
   measurement.submit_ns = elapsed_ns(submit_start, Clock::now());
 
+  // stop 等写线程排空队列并完成 MCAP 收尾与清单发布。README 的基线在 WSL 的 9p
+  // 输出目录上测得；限流点被归到单写线程和文件写入，那是依据代码路径和 strace 的
+  // 推断，不是完整剖析。换文件系统后 stop_ms 不能横比。
   const auto stop_start = Clock::now();
   const robot_mcap::StopResult stopped = recorder.stop();
   measurement.stop_ns = elapsed_ns(stop_start, Clock::now());
@@ -252,6 +279,8 @@ Measurement record_direct(const std::filesystem::path& root, const std::string& 
     throw std::runtime_error("sync stop did not confirm durability");
   }
 
+  // file_bytes 是完整 MCAP 文件大小，含 header、chunk 索引和 summary，不是 payload
+  // 总量；不要拿它和 messages × payload_bytes 直接换算吞吐。
   const auto session = parent / "session";
   measurement.file_bytes = std::filesystem::file_size(session / "data_0000.mcap");
   const auto read = robot_mcap_test::read_messages(session / "data_0000.mcap");
@@ -263,6 +292,9 @@ Measurement record_direct(const std::filesystem::path& root, const std::string& 
   return measurement;
 }
 
+// 插件装配场景。StartContext 的 required_free_bytes=0 跳过磁盘余量预检；
+// runtime.stop 走完整生命周期（停止源、等待回调、finalize flow、释放插件），
+// 比 record_direct 的 stop() 多出插件编排成本，两者不能横比。
 Measurement record_runtime(const std::filesystem::path& root, const std::string& name,
                            std::uint32_t messages, std::size_t payload_bytes,
                            std::uint64_t queue_bytes) {
@@ -331,6 +363,9 @@ Measurement record_runtime(const std::filesystem::path& root, const std::string&
   return measurement;
 }
 
+// 读回场景：读取 record-owned-1k 生成的会话，所以套件顺序不能随意调整，单独运行
+// 前要先跑默认套件。这里 submit_* 列实际是读取阶段耗时，stop_ms 恒为 0；逐条检查
+// sequence 连续，用于排除“条数碰巧对上但内容写坏了”的情况。
 Measurement replay_read(const std::filesystem::path& session,
                         const std::string& name, std::size_t payload_bytes,
                         std::uint64_t expected_messages) {
@@ -364,6 +399,11 @@ Measurement replay_read(const std::filesystem::path& session,
   return measurement;
 }
 
+// 过载场景：1 MiB 预算远小于 1000 × 1 MiB 的提交量，预期同时出现接受和拒绝。
+// 判据：拒绝原因只能是 QueueFull——其他错误说明录制器坏了，直接抛异常；接受和
+// 拒绝都必须非零（否则场景不构成过载，也抛异常）；停止后 MCAP 读回条数必须等于
+// accepted。场景比的不是吞吐，而是满载时拒绝路径的行为和延迟。README 基线 5 次
+// 都是 2 接受、998 拒绝（实测），具体数字取决于写线程抢走第一条的速度。
 Measurement overload(const std::filesystem::path& root, const std::string& name,
                      std::uint32_t attempts, std::size_t payload_bytes,
                      std::uint64_t queue_bytes) {
@@ -433,6 +473,9 @@ Measurement overload(const std::filesystem::path& root, const std::string& name,
   return measurement;
 }
 
+// 场景名到参数的唯一映射，命令行第三参数也走这里，保证单独运行与套件同参。
+// 各场景的 submit 列口径不同（copy 含 memcpy、owned 只算交接、runtime 含 mock
+// 生成、replay 是读取），数字只在同一场景、同一环境的多次运行之间可比。
 Measurement run_named(const std::filesystem::path& root, const std::string& name) {
   if (name == "record-copy-1k") {
     return record_direct(root, name, kCopyMessages, kSmallPayload, kSmallQueue, false,
@@ -443,6 +486,8 @@ Measurement run_named(const std::filesystem::path& root, const std::string& name
                          robot_mcap::DurabilityMode::Close);
   }
   if (name == "record-owned-64k") {
+    // 大载荷场景把每条消息的写盘量从 1 KiB 提高到 64 KiB，和 1 KiB 场景一起
+    // 区分队列交接与写盘成本。
     return record_direct(root, name, kLargeMessages, kLargePayload, kLargeQueue, true,
                          robot_mcap::DurabilityMode::Close);
   }
@@ -454,6 +499,8 @@ Measurement run_named(const std::filesystem::path& root, const std::string& name
                        kOwnedMessages);
   }
   if (name == "sync-stop-1k") {
+    // 与其他直接录制场景的区别只在 stop：Sync 要求在发布前同步数据卷、元数据和
+    // 目录，stop_ms 因此受 fsync 限制（推断）。
     return record_direct(root, name, kSyncMessages, kSmallPayload, kSyncQueue, true,
                          robot_mcap::DurabilityMode::Sync);
   }
@@ -463,6 +510,8 @@ Measurement run_named(const std::filesystem::path& root, const std::string& name
   throw std::runtime_error("unknown scenario: " + name);
 }
 
+// 固定顺序跑完整套件；replay-read-1k 依赖前面 record-owned-1k 的产物。
+// 任一场景抛异常会中止后续场景，已打印的行仍然有效。
 int run_suite(const std::filesystem::path& root) {
   const std::vector<std::string> scenarios = {
       "record-copy-1k",  "record-owned-1k", "record-owned-64k", "runtime-mock-1k",
@@ -484,6 +533,9 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path root = argv[1];
     std::filesystem::create_directories(root);
+    // 一次调用只输出单次测量，不做重复运行或统计。建立基线或判断回归时按 README
+    // 口径在同一机器上跑 5 次取中位数和 min/max；单次数字的抖动足以掩盖回归
+    // （实测 record-copy-1k 的 p99 有一次约为其余运行的 5 倍）。
     print_environment(root);
     print_header();
     if (argc == 3) {

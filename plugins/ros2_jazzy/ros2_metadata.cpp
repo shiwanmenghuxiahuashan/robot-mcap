@@ -26,16 +26,27 @@
 #include <unistd.h>
 #endif
 
+// Ros2MetadataWriter 的实现：用 MCAP Reader 统计已完成的会话，调用 Jazzy
+// MetadataIo 写 metadata.yaml，再原子改写清单。由宿主在 PluginRuntime::stop()
+// 之后显式调用，核心不链接 ROS。关键不变量：写入 metadata 的 topic 名称与
+// 类型、计数和时间范围必须来自 MCAP 本身而不是清单，保证 ros2 bag info/play
+// 看到的内容与数据文件一致；清单只用于确认终态、同步模式和取数据卷路径。
+
 namespace robot_mcap::ros2 {
 namespace {
 
 using Json = nlohmann::json;
+// 与 Jazzy rosbag2_storage::BagMetadata 的时间点类型一致，数值是 Unix epoch
+// 起的纳秒。
 using TimePoint = std::chrono::time_point<std::chrono::high_resolution_clock>;
 
+// 统一 operation 名称，宿主据此区分收尾阶段和核心录制阶段的失败。
 Status error(std::string detail) {
   return {"ros2_metadata", {}, std::move(detail)};
 }
 
+// 以下两个文本 I/O 辅助函数用异常报告失败，由 write() 转换成 Status；
+// 它们不参与核心的 OutputSink 抽象，只服务适配层收尾。
 std::string read_text_file(const std::filesystem::path& path) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
@@ -61,6 +72,9 @@ void write_text_file(const std::filesystem::path& path, const std::string& conte
   }
 }
 
+// 以下两个 sync 函数只在 POSIX 生效：open + fsync。目录项也要单独同步，
+// 崩溃后才能保证 rename 结果持久；Windows 没有等价语义，退化为空操作，
+// 因此 durability=Sync 在 Windows 上得不到同等保证。
 void sync_file(const std::filesystem::path& path) {
 #ifndef _WIN32
   const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -95,6 +109,8 @@ void sync_directory(const std::filesystem::path& path) {
 #endif
 }
 
+// 诊断对象按清单契约固定输出全部键：缺失的 topic/log_time_ns 写 null，
+// log_time_ns 用十进制字符串，避免 JSON 数字精度问题。
 Json diagnostic_json(const Ros2Diagnostic& diagnostic) {
   Json item;
   item["code"] = diagnostic.code;
@@ -108,6 +124,11 @@ Json diagnostic_json(const Ros2Diagnostic& diagnostic) {
   return item;
 }
 
+// 以临时文件 + fsync + rename 覆盖 manifest.json，失败时删除临时文件并返回
+// Status；sync 为 true 时同步临时文件和会话目录。
+// 整个清单由 nlohmann::json 重新序列化（2 空格缩进、对象键按字典序），
+// 与核心写入器的字节布局不同，读取方只能依赖 JSON 语义。rename 覆盖已有
+// 文件在 POSIX 上原子，Windows 分支未验证。
 Status rewrite_manifest(const std::filesystem::path& session_directory, Json& manifest,
                         bool sync) {
   if (!manifest.contains("diagnostics") || !manifest["diagnostics"].is_array()) {
@@ -137,9 +158,12 @@ Status rewrite_manifest(const std::filesystem::path& session_directory, Json& ma
 Ros2MetadataWriter::Ros2MetadataWriter(Ros2MetadataOptions options)
     : options_(std::move(options)) {}
 
+// 只处理 v1 的单数据卷 files[0]。失败路径统一走 fail()，已写好的 MCAP 保持
+// 不动；成功时先落 metadata.yaml，再让清单可见。
 Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
                                  const Ros2SourceOptions& source_options,
                                  const IRos2Diagnostics& diagnostics) const {
+  // 解析失败时清单结构不可信，无法标记 failed，只能直接返回错误。
   const auto manifest_path = session_directory / "manifest.json";
   Json manifest;
   try {
@@ -148,9 +172,13 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     return error(std::string("cannot read manifest: ") + exception.what());
   }
 
+  // durability 缺失按 close 处理。后续所有 value() 都假定字段类型正确；遇到
+  // 类型不符会抛 type_error，本函数没有捕获，违反返回 Status 的约定。
   const bool sync = manifest.contains("durability") &&
                     manifest["durability"].value("requested_mode", "close") == "sync";
 
+  // 失败路径：写入 failed 状态和诊断后重写清单。重写也失败时只返回重写
+  // 错误，原始失败原因不会留下记录。
   auto fail = [&](const Status& cause) -> Status {
     manifest["ros2_replay"] = {{"state", "failed"}, {"metadata_path", nullptr}};
     Json root_diagnostics = Json::array();
@@ -171,6 +199,7 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
   if (options_.fail_for_test) {
     return fail(error("injected metadata failure"));
   }
+  // 终态清单检查：必须 state=finalized、files 非空且首卷 finalized。
   if (manifest.value("state", "failed") != "finalized" || !manifest.contains("files") ||
       !manifest["files"].is_array() || manifest["files"].empty()) {
     return fail(error("session is not finalized"));
@@ -180,6 +209,8 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
   if (relative_path.empty() || file.value("state", "partial") != "finalized") {
     return fail(error("data file is not finalized"));
   }
+  // relative_path 直接与会话目录拼接，未按 session-v1 契约拒绝绝对路径、
+  // 盘符和 '..'；当前信任清单由本进程核心写出。
   const auto data_path = session_directory / relative_path;
   if (!std::filesystem::exists(data_path)) {
     return fail(error("data file is missing: " + data_path.string()));
@@ -187,6 +218,8 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
 
   rosbag2_storage::BagMetadata metadata;
   try {
+    // 只读 summary 且不回退扫描：核心写出的 MCAP 必带 Summary 和 Statistics，
+    // 缺其中任何一项都无法生成一致的 metadata。
     mcap::McapReader reader;
     const auto opened = reader.open(data_path.string());
     if (!opened.ok()) {
@@ -201,6 +234,8 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
       return fail(error("MCAP statistics are unavailable"));
     }
 
+    // 时间范围取 Statistics 中的最小/最大 log_time，与清单 files[] 的口径
+    // 一致；没有任何消息时 duration 显式归零，避免无符号下溢。
     const std::uint64_t start_ns = statistics->messageStartTime;
     const std::uint64_t end_ns = statistics->messageEndTime;
     const std::uint64_t duration_ns =
@@ -208,6 +243,11 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     const TimePoint starting_time{std::chrono::nanoseconds(static_cast<std::int64_t>(start_ns))};
     const std::chrono::nanoseconds duration{static_cast<std::int64_t>(duration_ns)};
 
+    // 以下字段是 rosbag2 的外部契约：version 9 对应 Jazzy 的
+    // rosbag2_bagfile_information；storage_identifier 必须为 "mcap"；
+    // relative_file_paths/files 指向会话目录内的真实文件；starting_time 为
+    // Unix epoch 纳秒，duration 为纳秒；compression_* 空串表示未压缩；
+    // ros_distro 固定 jazzy。bag_size 按 Jazzy 头文件说明不会序列化。
     metadata.version = 9;
     metadata.bag_size = std::filesystem::file_size(data_path);
     metadata.storage_identifier = "mcap";
@@ -223,11 +263,15 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     metadata.custom_data = {};
     metadata.ros_distro = "jazzy";
 
+    // offered_qos_profiles 写的是配置中的订阅 QoS，不是发布端实际 QoS；
+    // channel 对应的 topic 不在配置里时回退默认 Ros2Qos。重复配置同名 topic
+    // 时后一项覆盖前一项。
     std::map<std::string, Ros2Qos> qos_by_topic;
     for (const auto& topic : source_options.topics) {
       qos_by_topic[topic.topic] = topic.qos;
     }
 
+    // 按 MCAP channel id 升序，保证 metadata.yaml 的 topic 顺序稳定。
     auto channels = reader.channels();
     auto schemas = reader.schemas();
     std::vector<std::pair<std::uint16_t, mcap::ChannelPtr>> ordered_channels(
@@ -239,13 +283,19 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
       topic.id = channel_id;
       topic.name = channel->topic;
       topic.serialization_format = channel->messageEncoding;
+      // type 取 MCAP Schema 的 name（ROS 全名）。无 Schema 的 channel 会留下
+      // 空 type，ros2 bag play 无法解析；本适配层注册的 channel 始终带 Schema。
       const auto schema = schemas.find(channel->schemaId);
       if (schema != schemas.end() && schema->second) {
         topic.type = schema->second->name;
       }
+      // Jazzy 的 TopicMetadata::offered_qos_profiles 是 vector<rclcpp::QoS>，
+      // 序列化后包含完整策略列表和默认值。type_description_hash 保持空：
+      // 核心不写 REP-2011 类型哈希，rosbag2 自录文件这里通常是 RIHS01_...。
       const auto qos = qos_by_topic.find(channel->topic);
       topic.offered_qos_profiles.push_back(
           qos == qos_by_topic.end() ? Ros2Qos{}.to_rclcpp() : qos->second.to_rclcpp());
+      // 计数来自 MCAP Statistics 的 channelMessageCounts，缺失条目按 0 处理。
       std::size_t count = 0;
       const auto count_entry = statistics->channelMessageCounts.find(channel_id);
       if (count_entry != statistics->channelMessageCounts.end()) {
@@ -259,6 +309,10 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
   }
 
   try {
+    // MetadataIo::write_metadata 返回 void，Jazzy 实现直接用 ofstream 写
+    // metadata.yaml，不检查打开/写入失败：Close 模式下普通 I/O 错误不会抛
+    // 异常也不会被这里发现；Sync 模式下随后的 fsync 会失败并进入 catch。
+    // metadata.yaml 本身不是原子发布。
     rosbag2_storage::MetadataIo io;
     io.write_metadata(session_directory.string(), metadata);
     if (sync) {
@@ -268,6 +322,8 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     return fail(error(std::string("metadata write failed: ") + exception.what()));
   }
 
+  // 先写 metadata.yaml，成功后才把清单标成 ready；清单改写失败会返回错误，
+  // 此时磁盘上可能已有 metadata.yaml 而清单未更新，读取方应以清单为准。
   manifest["ros2_replay"] = {{"state", "ready"}, {"metadata_path", "metadata.yaml"}};
   if (!manifest.contains("diagnostics") || !manifest["diagnostics"].is_array()) {
     manifest["diagnostics"] = Json::array();

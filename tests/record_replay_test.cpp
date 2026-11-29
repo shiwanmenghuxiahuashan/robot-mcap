@@ -1,3 +1,10 @@
+// 不依赖 ROS 的端到端录制/重放测试，由 CTest 目标 record_replay 调用。
+// 直接使用 Recorder 和 PluginRuntime 两条路径，产生五个会话：
+// direct-copy/direct-owned 分别走 submit_copy/submit_owned 录制，再各自重放成
+// replay-copy/replay-owned；runtime 用 MockSourcePlugin 验证宿主装配路径。
+// 断言只看用户可观察的产物：MCAP 读回内容、会话文件、manifest 冒烟字段和
+// StopResult，不碰内部计数器或线程细节。
+
 #include "robot_mcap/plugin_runtime.hpp"
 #include "robot_mcap/recorder.hpp"
 #include "robot_mcap/recording_flow.hpp"
@@ -22,6 +29,11 @@ namespace {
 
 using robot_mcap_test::RecordedMessage;
 
+// 直接路径录 4096 条 256 字节消息，消息量足以暴露顺序、编号或截断错误；
+// runtime 路径沿用 MockSourcePlugin 的默认规模 2048 条 128 字节消息。
+// 两组共用同一套时间/序号规则：log time 每条加 1 ms，publish time 再加 7 ns，
+// wire sequence = 7 + index * 3。数值刻意非零、非连续，字段互换或重新编号都会
+// 在比对时失败。
 constexpr std::uint32_t kDirectMessages = 4096;
 constexpr std::size_t kDirectPayloadBytes = 256;
 constexpr std::uint32_t kRuntimeMessages = 2048;
@@ -31,9 +43,11 @@ constexpr std::uint64_t kLogTimeStepNs = 1'000'000;
 constexpr std::uint64_t kPublishTimeOffsetNs = 7;
 constexpr std::uint32_t kSequenceStride = 3;
 constexpr std::uint32_t kSequenceOffset = 7;
-// 队列预算大于单个场景的总载荷，避免把吞吐测试变成 QueueFull 测试。
+// 队列预算大于单个场景的总载荷，避免 QueueFull 把数据路径测试变成拒绝路径。
 constexpr std::uint64_t kQueueByteLimit = 8ULL * 1024 * 1024;
 
+// 没有测试框架：失败抛 runtime_error，main 捕获后非零退出。CHECK_OK 和
+// CHECK_SUBMIT 把 Status 的 operation、path、detail 拼进消息，便于定位。
 #define CHECK(condition)                                                                  \
   do {                                                                                    \
     if (!(condition)) {                                                                   \
@@ -61,6 +75,8 @@ void check_submit(const robot_mcap::SubmitResult& result) {
 #define CHECK_SUBMIT(expression) check_submit(expression)
 
 // 期望值与 mock 源分开实现。两份公式出现分歧时，测试会失败，而不是自己证明自己。
+// 这里按 wire sequence 的小端前 4 字节和 0xA5 填充重建；不能调用 mock_payload，
+// 否则 mock 的错误会和期望一起漂移。
 std::vector<std::byte> expected_payload(std::uint32_t sequence, std::size_t size) {
   std::vector<std::byte> payload(size < 4 ? 4 : size, std::byte{0xA5});
   for (std::size_t index = 0; index < 4; ++index) {
@@ -69,6 +85,8 @@ std::vector<std::byte> expected_payload(std::uint32_t sequence, std::size_t size
   return payload;
 }
 
+// 时间与序号的期望公式，和 mock_source.hpp 独立维护。参数 index 是录制序号，
+// 不是 wire sequence；wire 值由 expected_wire_sequence 单独推导。
 std::uint64_t expected_log_time(std::uint32_t index) {
   return kStartLogTimeNs + static_cast<std::uint64_t>(index) * kLogTimeStepNs;
 }
@@ -81,16 +99,25 @@ std::uint32_t expected_wire_sequence(std::uint32_t index) {
   return kSequenceOffset + index * kSequenceStride;
 }
 
+// schema 描述在测试侧独立构造，不复用 mock 支持件里的值。schema 名、编码和字段
+// 文本一旦任一侧被改，读回比对就会失败。payload 不是合法 CDR，但核心只搬运
+// 字节、不解析；真实 CDR 合法性由 ros2_jazzy 测试覆盖。
 robot_mcap::SchemaSpec mock_schema() {
   return {"robot_mcap_test/MockTelemetry", "ros2msg",
           "uint32 sequence\nuint8[] payload\n"};
 }
 
+// 直接录制路径的通道描述：topic 和 encoding 与 MockSourceConfig 的默认值一致，
+// 改任一侧都要同步，否则 runtime 场景会在比对时失败。PerMessage 让每条都带真实
+// publish time，覆盖完整时间路径。
 robot_mcap::ChannelSpec mock_channel() {
   return {"/mock/telemetry", "cdr", mock_schema(),
           robot_mcap::PublishTimePolicy::PerMessage};
 }
 
+// 按录制序号 index 重建全部期望值并逐字段比对。参数 sequence 是 index，不是
+// wire sequence；wire 值由 expected_wire_sequence 推导，命名容易混淆。比对按
+// 文件物理顺序，与提交顺序一致，所以顺序变化也会被发现。
 void check_message(const RecordedMessage& message, std::uint32_t sequence,
                    std::size_t payload_size) {
   const auto schema = mock_schema();
@@ -117,6 +144,8 @@ std::string read_text(const std::filesystem::path& path) {
 
 // manifest 的完整解析由 recorder_lifecycle 覆盖。这里在集成层做冒烟检查，
 // 防止零字节或丢失关键字段的清单被当成可用会话。
+// 用子串匹配而不是 JSON 解析，避免给核心测试引入 JSON 依赖；因此这里只锁定
+// 终态、计数、topic/schema 名和 publish_time_policy 是否出现。
 void check_manifest(const std::filesystem::path& session, std::uint64_t messages) {
   const auto manifest = read_text(session / "manifest.json");
   CHECK(manifest.find("\"state\": \"finalized\"") != std::string::npos);
@@ -130,6 +159,8 @@ void check_manifest(const std::filesystem::path& session, std::uint64_t messages
   CHECK(std::filesystem::file_size(session / "recording-config.json") > 0);
 }
 
+// 两个会话必须逐条、逐字段相同，顺序也相同（按文件物理顺序读取）。
+// 任一处不同说明读回或重放路径丢了字段、改了序号或改了载荷。
 void check_same_stream(const std::vector<RecordedMessage>& first,
                        const std::vector<RecordedMessage>& second) {
   CHECK(first.size() == second.size());
@@ -146,6 +177,10 @@ void check_same_stream(const std::vector<RecordedMessage>& first,
   }
 }
 
+// 直接使用 Recorder，不经过 PluginRuntime。owned 选择 submit_owned 或
+// submit_copy；其余流程相同：录 4096 条带 Schema 的消息，停止后检查终态、
+// 会话产物、manifest 冒烟字段，再用上游 reader 逐条比对。返回会话目录，
+// 供重放用例作为输入。
 std::filesystem::path record_direct(const std::filesystem::path& root, bool owned,
                                     const std::string& name) {
   const auto parent = root / name;
@@ -179,7 +214,10 @@ std::filesystem::path record_direct(const std::filesystem::path& root, bool owne
   const robot_mcap::StopResult stopped = recorder.stop();
   CHECK(stopped.ok());
   CHECK(stopped.file_state == robot_mcap::FileState::Finalized);
+  // file_state 不是 Finalized 时，后面的读回结果都不可信。
   const auto session = parent / "session";
+  // 三个文件是 v1 完成会话的最小集合；timing 旁路只在有额外时间证据时出现，
+  // 本测试的时间都由调用方直接给出，不要求旁路文件。
   CHECK(std::filesystem::exists(session / "data_0000.mcap"));
   CHECK(std::filesystem::exists(session / "recording-config.json"));
   CHECK(std::filesystem::exists(session / "manifest.json"));
@@ -192,6 +230,10 @@ std::filesystem::path record_direct(const std::filesystem::path& root, bool owne
   return session;
 }
 
+// 把第一个会话读回后原样重放进第二个 Recorder，再读回并逐字段比较。
+// 重放使用 submit_owned，通道按读回的 schema 元数据重新注册；这验证数据契约
+// 在“读 -> 写”第二遍后仍然成立，也验证用读回描述在新 Recorder 中注册通道不会
+// 改变任何字段。
 void replay_session(const std::filesystem::path& first_session,
                     const std::filesystem::path& replay_parent) {
   const auto messages =
@@ -212,7 +254,8 @@ void replay_session(const std::filesystem::path& first_session,
       robot_mcap::PublishTimePolicy::PerMessage};
   robot_mcap::ChannelId channel = 0;
   CHECK_OK(recorder.register_channel(channel_spec, channel));
-  // 本测试录制的每条消息都有 publish time，所以读回值可以直接用于重放。
+  // 本测试录制的每条消息都有 publish time，所以读回值可以直接用于重放；
+  // 若某条是回填值，这里会把 log_time 当成源时间写回去，掩盖时间证据丢失。
   for (const auto& message : messages) {
     robot_mcap::OwnedMessage owned;
     owned.log_time_ns = message.log_time;
@@ -229,6 +272,9 @@ void replay_session(const std::filesystem::path& first_session,
   check_same_stream(messages, replayed);
 }
 
+// 宿主装配路径：Recorder -> CoreRecordingSink -> RecordingFlow -> PluginRuntime，
+// 数据源是只依赖公共接口的 MockSourcePlugin。这里不直接调用 Recorder 的写 API，
+// 验证 runtime.start/stop 的依赖排序、预检和收尾能把数据完整落盘。
 void record_with_runtime(const std::filesystem::path& root) {
   const auto parent = root / "runtime";
   std::filesystem::create_directories(parent);
@@ -241,6 +287,9 @@ void record_with_runtime(const std::filesystem::path& root) {
   auto flow = std::make_shared<robot_mcap::RecordingFlow>(
       robot_mcap::StartContext{parent, 0});
   robot_mcap_test::MockSourceConfig config;
+  // message 数、载荷、schema、publish offset 和 sequence 参数都显式写回测试
+  // 常量，避免支持件默认值变动后 runtime 场景悄悄换口径。时间起点/步长、topic
+  // 和 encoding 仍用 MockSourceConfig 默认值，改动默认值时这里必须同步。
   config.message_count = kRuntimeMessages;
   config.payload_size = kRuntimePayloadBytes;
   config.schema = mock_schema();
@@ -256,10 +305,12 @@ void record_with_runtime(const std::filesystem::path& root) {
         return std::make_shared<robot_mcap_test::MockSourcePlugin>(config);
       }));
   // 源依赖 flow 提供的 IMessageSink 和 IRecordingStatus，运行时必须先启动 flow。
+  // 这里故意把源写在参数前面，证明顺序由依赖解析决定，而不是列表顺序。
   CHECK_OK(runtime.start({config.plugin_id, "recording_flow"}));
   CHECK(flow->recording());
   const robot_mcap::RuntimeStopResult stopped = runtime.stop();
   CHECK(stopped.ok());
+  // flow 的 stop 结果必须存在且 ok，说明关闭阶段走完了核心收尾。
   CHECK(flow->result().stop.has_value());
   CHECK(flow->result().stop->ok());
   const auto messages =
@@ -281,8 +332,12 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path test_root =
         std::filesystem::path(argv[1]) / "record_replay";
+    // 每次从空目录开始，避免上次失败留下的会话干扰本次断言。
     std::filesystem::remove_all(test_root);
     std::filesystem::create_directories(test_root);
+    // 五个会话：direct-copy、direct-owned、replay-copy、replay-owned、runtime。
+    // replay-copy 使用 direct-copy 的输出，replay-owned 使用 direct-owned 的
+    // 输出；调换会让重放验证的路径和名字不符。
     const auto copy_session = record_direct(test_root, false, "direct-copy");
     const auto owned_session = record_direct(test_root, true, "direct-owned");
     replay_session(copy_session, test_root / "replay-copy");

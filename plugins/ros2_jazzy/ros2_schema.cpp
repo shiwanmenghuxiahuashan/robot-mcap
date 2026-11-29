@@ -12,15 +12,26 @@
 #include <utility>
 #include <vector>
 
+// 消息定义加载：按 ROS 类型名从 ament 安装目录取 .msg/.idl，递归拼接依赖，
+// 生成写入 MCAP Schema 的 ros2msg 文本。由 Ros2SourcePlugin::apply() 在录制
+// 开始前对每个配置 topic 调用；返回的失败只让该 topic 不可订阅，不阻止插件
+// 加载，文件系统 API 异常仍会上抛。输出是外部契约：rosbag2、Foxglove 等按
+// ros2msg 解析 schema.data。
+
 namespace robot_mcap::ros2 {
 namespace {
 
+// ros2msg 依赖段之间的分隔线：80 个 '=' 加换行，与 ros2 interface show 和
+// rosbag2 的消息定义输出一致。注意 collect() 在分隔线后直接拼接定义文本，
+// 缺少 ros2msg 要求的 `MSG: pkg/Type` 行，严格解析的外部工具会关联失败。
 constexpr const char* kSeparator =
     "================================================================================\n";
 
+// 解析后的类型标识。v1 实际只支持 msg：collect() 按 <kind>/<name>.msg 查找，
+// srv/action 因此找不到定义，这里只保留解析校验。
 struct ParsedType {
   std::string package;
-  std::string kind;  // msg, srv or action
+  std::string kind;  // msg、srv 或 action
   std::string name;
 };
 
@@ -53,6 +64,8 @@ std::vector<std::string> split(std::string_view value, char separator) {
   return parts;
 }
 
+// 接受 pkg/msg/Type（三段）和 pkg/Type（两段，按 msg 补全）；三段形式要求
+// kind 为 msg、srv 或 action。字段依赖的归一化也走这里。
 bool parse_type(const std::string& value, ParsedType& parsed, std::string& error) {
   const auto parts = split(value, '/');
   if (parts.size() == 3 && !parts[0].empty() && !parts[2].empty()) {
@@ -71,6 +84,8 @@ bool parse_type(const std::string& value, ParsedType& parsed, std::string& error
   return false;
 }
 
+// ROS 2 内置字段类型；byte/char 分别等价 uint8/int8。有界类型
+// （string<=N、Type[<=N]）不在此列：含 '=' 的行在 collect() 中整体跳过。
 bool is_builtin(std::string_view type) {
   static const std::set<std::string> kBuiltins{
       "bool",   "byte",    "char",    "float32", "float64", "int8",
@@ -79,6 +94,8 @@ bool is_builtin(std::string_view type) {
   return kBuiltins.find(std::string(type)) != kBuiltins.end();
 }
 
+// 去掉字段类型末尾的 [N] 或 []，返回元素类型；有界序列 Type[<=N] 在
+// collect() 的行过滤中已被跳过，到不了这里。
 std::string strip_array(std::string type) {
   const auto bracket = type.find('[');
   if (bracket != std::string::npos) {
@@ -87,6 +104,7 @@ std::string strip_array(std::string type) {
   return type;
 }
 
+// 二进制读入整个定义文件；打开或读取失败填 error 并返回 false，不抛异常。
 bool read_file(const std::filesystem::path& path, std::string& contents,
                std::string& error) {
   std::ifstream file(path, std::ios::binary);
@@ -102,6 +120,9 @@ bool read_file(const std::filesystem::path& path, std::string& contents,
   return true;
 }
 
+// 深度优先展开一个类型的依赖，把各段定义追加到 out。seen 以
+// package/kind/name 去重：同一类型只拼接一次，同时防止定义环导致无限递归。
+// 只从已安装 share 目录读取，包或文件缺失即失败；.idl 回退不做依赖展开。
 bool collect(const ParsedType& type, std::set<std::string>& seen, std::string& out,
              std::string& error) {
   const std::string key = type.package + "/" + type.kind + "/" + type.name;
@@ -142,11 +163,14 @@ bool collect(const ParsedType& type, std::set<std::string>& seen, std::string& o
     out.push_back('\n');
   }
   if (idl) {
-    // The installed .idl is used verbatim; dependency expansion is only implemented
-    // for .msg definitions in v1.
+    // .idl 原样返回，不展开 #include 依赖：v1 只对 .msg 实现依赖展开。
     return true;
   }
 
+  // 每行取第一个 token 作为字段类型：去掉行内注释和数组后缀，内置类型无需
+  // 展开。字段依赖支持同包简写 Type 和 pkg/Type，三段形式交给 parse_type
+  // 校验。注意行内含 '=' 就整行跳过：常量行因此被忽略，但 Type[<=N] 有界
+  // 序列里的自定义元素类型也会漏掉，依赖段会缺失。
   std::istringstream lines(text);
   std::string line;
   while (std::getline(lines, line)) {
@@ -188,6 +212,8 @@ bool collect(const ParsedType& type, std::set<std::string>& seen, std::string& o
 
 }  // namespace
 
+// 成功时 schema.type 原样保留输入（期望已是 pkg/msg/Type），encoding 恒为
+// "ros2msg"（含 .idl 回退），data 为拼接结果；失败时 error 非空、data 为空。
 SchemaText load_message_schema(const std::string& type) {
   SchemaText schema;
   schema.type = type;

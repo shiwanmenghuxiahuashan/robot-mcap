@@ -1,29 +1,44 @@
 #pragma once
 
+// MCAP 容器适配：把公共 ChannelSpec/MessageView 映射到上游 mcap::McapWriter。
+// 只负责一个数据文件的写入，不知道会话目录、清单或时间旁路，这些由 recorder
+// 和 session 模块负责。实现位于 src/mcap/。
+// 写出的文件带 Chunk、消息索引和 Summary，不压缩；失败通过 Status 返回，不抛异常。
+
 #include "robot_mcap/types.hpp"
 
 #include <memory>
 
 namespace robot_mcap {
 
-// Single-use writer. All calls must be serialized by the caller; the recorder uses a
-// mutex so channel registration can run on a producer thread while the writer thread
-// writes messages. Call finish() to close a complete MCAP. Session-level publication
-// and timing evidence are the caller's responsibility.
+// 单次使用的写入器。调用方必须串行化所有调用；录制器在内部串行化，
+// 因此生产者线程可以注册通道，同时写线程写入消息。
+// 完成一个完整 MCAP 需调用 finish()；会话级发布和时间旁路不在此类职责内。
 class McapFile {
 public:
   McapFile();
+  // 文件仍打开时直接放弃，不会隐式 finish()。
   ~McapFile();
 
   McapFile(const McapFile&) = delete;
   McapFile& operator=(const McapFile&) = delete;
 
+  // 独占创建 path 并打开 MCAP。path 为空、含内嵌 NUL 或 chunk_size_bytes 为 0
+  // 时返回错误；路径已存在时也失败，不覆盖旧文件。同一对象只绑定一个文件，
+  // 成功打开后不可再次 open()。
   Status open(const std::filesystem::path& path, const FileOptions& options = {});
+  // 注册通道并返回从 1 开始的 id。相同 topic 和完全相同的描述会复用已有 id；
+  // 描述冲突只拒绝本次注册，写入器保持打开。底层 I/O 失败会放弃文件，
+  // 之后 is_open() 为 false，所有调用都返回错误。
   Status register_channel(const ChannelSpec& spec, ChannelId& id);
+  // 写入一条消息。channel 必须是已注册的 id；data 只在本次调用期间借用，不保留。
+  // publish_time_ns 必须符合通道策略，否则返回错误且不写消息。
   Status write(ChannelId channel, MessageView message);
+  // 完成并关闭文件，写出索引和 Summary。成功后 is_open() 为 false；
+  // 失败会放弃文件，不能再次 finish()。
   Status finish();
 
-  // False after a fatal I/O failure or after finish().
+  // 致命 I/O 失败后或 finish() 之后为 false。
   bool is_open() const noexcept;
 
 private:

@@ -4,6 +4,12 @@
 
 namespace robot_mcap::ros2 {
 
+// ros2_adapter.hpp 的实现：QoS 到 rclcpp 的转换，以及线程安全的诊断和计数
+// 容器。这些对象同时被 executor 线程和宿主收尾/测试线程访问，锁的保护范围
+// 在这里固定；本文件不涉及 MCAP 或 ROS 节点。
+
+// depth 配合 rclcpp 默认的 keep_last 历史；未设置的 deadline、lifespan、
+// liveliness 等策略会以 rclcpp 默认值出现在 metadata.yaml 的 QoS 列表里。
 rclcpp::QoS Ros2Qos::to_rclcpp() const {
   rclcpp::QoS qos(depth);
   if (reliable) {

@@ -1,3 +1,6 @@
+// SHA-256 实现（FIPS 180-4）。io 的文件摘要和公共 sha256_hex 都走这里，
+// 清单里的 sha256 字段因此和实际文件内容使用同一套实现。实例只持有自己的状态，
+// 不共享任何全局数据。
 #include "common/sha256.hpp"
 
 #include <algorithm>
@@ -6,6 +9,7 @@
 namespace robot_mcap::detail {
 namespace {
 
+// FIPS 180-4 的 64 个轮常量：前 64 个素数立方根小数部分的前 32 位。
 constexpr std::uint32_t kRoundConstants[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U,
     0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
@@ -20,6 +24,7 @@ constexpr std::uint32_t kRoundConstants[64] = {
     0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
 };
 
+// FIPS 180-4 初始哈希值：前 8 个素数平方根小数部分的前 32 位。
 constexpr std::uint32_t kInitialState[8] = {
     0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
     0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
@@ -40,6 +45,8 @@ void Sha256::update(const void* data, std::size_t size) {
     return;
   }
   const auto* bytes = static_cast<const std::uint8_t*>(data);
+  // 先累计总位数（finalize 的填充尾部要用），再按 64 字节块消费；
+  // 不足一块的余量留在 buffer_ 里等下一次 update。
   bit_length_ += static_cast<std::uint64_t>(size) * 8U;
   while (size > 0) {
     const auto take = std::min<std::size_t>(size, sizeof(buffer_) - buffer_size_);
@@ -55,6 +62,8 @@ void Sha256::update(const void* data, std::size_t size) {
 }
 
 std::string Sha256::finalize() {
+  // 按 FIPS 180-4 填充：先补 0x80，再补 0 直到长度模 64 余 56，
+  // 最后 8 字节以大端写入填充前的总位数。
   const std::uint64_t bit_length = bit_length_;
   buffer_[buffer_size_++] = 0x80U;
   if (buffer_size_ > 56) {
@@ -73,6 +82,7 @@ std::string Sha256::finalize() {
   transform(buffer_);
 
   static constexpr char kHex[] = "0123456789abcdef";
+  // state_ 的每个 32 位字按高位到低位展开成小写十六进制。
   std::string result;
   result.reserve(64);
   for (const auto word : state_) {
@@ -85,6 +95,7 @@ std::string Sha256::finalize() {
 
 void Sha256::transform(const std::uint8_t* block) {
   std::uint32_t words[64];
+  // 前 16 个字按大端从 64 字节块解出，其余 48 个字由消息扩展递推。
   for (std::size_t index = 0; index < 16; ++index) {
     words[index] = (static_cast<std::uint32_t>(block[index * 4]) << 24U) |
                    (static_cast<std::uint32_t>(block[index * 4 + 1]) << 16U) |
@@ -108,6 +119,7 @@ void Sha256::transform(const std::uint8_t* block) {
   auto g = state_[6];
   auto h = state_[7];
 
+  // FIPS 180-4 的 64 轮压缩函数；工作变量滚动更新，循环结束后加回 state_。
   for (std::size_t index = 0; index < 64; ++index) {
     const auto s1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
     const auto choose = (e & f) ^ (~e & g);
