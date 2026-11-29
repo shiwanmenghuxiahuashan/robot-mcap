@@ -89,12 +89,13 @@ if(BUILD_TESTING)
   set_tests_properties(record_replay PROPERTIES TIMEOUT 120)
 endif()
 
+option(ROBOT_MCAP_BUILD_BENCHMARKS "Build benchmark executables" OFF)
+
 option(ROBOT_MCAP_WITH_ROS2 "Build the ROS 2 Jazzy adapter and tests" OFF)
 if(ROBOT_MCAP_WITH_ROS2)
   add_subdirectory(plugins/ros2_jazzy)
 endif()
 
-option(ROBOT_MCAP_BUILD_BENCHMARKS "Build benchmark executables" OFF)
 if(ROBOT_MCAP_BUILD_BENCHMARKS)
   add_executable(robot_mcap_core_bench benchmarks/core_bench.cpp)
   target_link_libraries(robot_mcap_core_bench

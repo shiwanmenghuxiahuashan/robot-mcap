@@ -84,9 +84,97 @@ rm -rf build/bench/bench-out
 
 `record-copy-1k` 的 p99 在 5 次里有一次 14.34 µs，其余在 2.51 到 2.99 µs。这种抖动说明单次数字不可用于回归判断，回归要看同一环境的 5 次中位数和范围。
 
+## ROS 2 对比
+
+仅 Jazzy 构建。`ros2_bench` 提供合成发布者和自研 `ros2_source` 录制模式，`ros2_compare.sh` 用同一个发布程序分别跑自研路径和 rosbag2 mcap 录制。
+
+### 构建
+
+```sh
+source /opt/ros/jazzy/setup.bash
+cmake -S . -B build/jazzy -DBUILD_TESTING=ON \
+  -DROBOT_MCAP_WITH_ROS2=ON -DROBOT_MCAP_BUILD_BENCHMARKS=ON \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFETCHCONTENT_SOURCE_DIR_FOXGLOVE_MCAP=<pinned mcap checkout>
+cmake --build build/jazzy -j 8
+```
+
+### 运行
+
+```sh
+bash benchmarks/ros2_compare.sh \
+  build/jazzy/plugins/ros2_jazzy/robot_mcap_ros2_bench \
+  build/jazzy/plugins/ros2_jazzy/librobot_mcap_ros2_source.so \
+  build/jazzy/ros2-bench 1024 2000 5
+```
+
+参数依次是 payload 字节数、发布速率和持续秒数。脚本先跑自研路径，再用同一个发布程序跑 rosbag2。每档负载重复 5 次，下表是中位数。
+
+### 方法
+
+- 发布者是 `std_msgs/msg/UInt8MultiArray`，固定 payload 和速率，等订阅者就绪后开始。
+- 两边用同一个发布程序、topic、payload 和速率，各起一次发布进程；发布端记录实际发布数和耗时。
+- 自研停止时间从 `runtime.stop()` 到 `metadata.yaml` 写完。rosbag2 从 `SIGINT` 到进程退出。两者都包含收尾，但运行时不同。
+- 单 topic 表和实际画像的默认 QoS 都是 reliable、depth 10，作为录制器的对照。真实相机和雷达常用 best_effort；把 `camera_topic`/`lidar_topic` 里的 `reliable` 改成 false 可测实际 QoS。
+- 一次 best-effort 试跑显示这个画像在 WSL 的 9p 输出上不可行：自研只录到 3 帧相机、0 帧雷达，rosbag2 的相机和雷达都是 0，关节和底盘正常。实际机器人如果使用 best-effort 传感器，需要先降低分辨率、点数或速率。
+- 自研队列 64 MiB；rosbag2 Jazzy 默认 cache 100 MiB，双缓冲约 200 MiB。自研日志的 received 等于 recorded，说明丢包发生在 DDS 侧；rosbag2 没有 received 计数。
+- 环境是 WSL2 Ubuntu 24.04 Jazzy，GCC 13.3，Release，Fast DDS（构建默认，环境未覆盖 `RMW_IMPLEMENTATION`），输出在 `/mnt/d` 的 9p 挂载上。每次运行的 `env.txt` 记录 build type、RMW、编译器、git 版本、二进制 SHA 和 CPU 数。
+
+### 结果
+
+| 负载 | 实现 | 发布 | 录制 | 丢弃 | payload MiB/s | MCAP bytes | session bytes | stop ms 中位数 (min-max) |
+|---|---|---|---|---|---|---|---|---|
+| 1 KiB / 2 kHz | 自研 | 10,000 | 10,000 | 0 | 1.95 | 10,876,427 | 10,879,099 | 25.8 (19.0-27.8) |
+| 1 KiB / 2 kHz | rosbag2 | 10,000 | 10,000 | 0 | 1.95 | 10,879,714 | 10,881,012 | 36.5 (33.2-37.9) |
+| 64 KiB / 2 kHz | 自研 | 10,000 | 10,000 | 0 | 125.0 | 656,086,685 | 656,089,358 | 26.9 (22.9-29.3) |
+| 64 KiB / 2 kHz | rosbag2 | 10,000 | 10,000 | 0 | 125.0 | 656,120,254 | 656,121,552 | 35.2 (30.7-36.7) |
+
+### 结论和限制
+
+- 两档负载两边都录满 10,000 条，零丢弃。这组数据没有找到录制器的上限，也不能说明更高负载下的差异。
+- 文件大小差异在 0.04% 以内，来自 MCAP 头、索引和元数据，不构成实际差异。
+- 停止口径不同。自研是 `runtime.stop()` 加 metadata 写入，rosbag2 是 `SIGINT` 到进程退出。表格只记录各自收尾时间，不能据此比较倍数。
+- 自研在负载结束后最多还会空闲约 15 秒，录制窗口是 20 秒；rosbag2 空闲 2 秒。停止时间都在空闲之后测量，所以空闲差不进入数字，但收尾边界仍不同。
+- 没有测 CPU 和峰值内存，也没有找单 topic 的精确丢包阈值。162.43 MiB/s 的实际画像见下节。
+- 原始日志在测量机的 `build/jazzy/ros2-bench-5/` 和 `build/jazzy/ros2-bench-5-large/`，不进仓库。
+
+### 实际机器人画像
+
+`PROFILE=realistic` 使用 10 个 topic。topic、几何、关节数、速率和 QoS 都在 `realistic_topics()`；脚本通过 `ros2_bench list-topics` 读取同一份 topic 列表，不再复制一份。
+
+| topic | 类型 | 速率 | 单条 payload | QoS |
+|---|---|---|---|---|
+| 5 路相机 `/camera/{front_left,front_right,left,right,rear}` | `sensor_msgs/msg/Image` | 每路 30 Hz | 921,600 | reliable depth 10 |
+| 左右臂 `/arm/{left,right}/joint_states` | `sensor_msgs/msg/JointState` | 每路 100 Hz | 约 232 | reliable depth 10 |
+| 底盘 `/chassis/odom` | `nav_msgs/msg/Odometry` | 50 Hz | 约 768 | reliable depth 10 |
+| 前后雷达 `/lidar/{front,rear}` | `sensor_msgs/msg/PointCloud2` | 每路 10 Hz | 1,600,000 | reliable depth 10 |
+| 合计 | | 420 msg/s | 162.43 MiB/s | |
+
+```sh
+PROFILE=realistic ALLOW_DROP=1 bash benchmarks/ros2_compare.sh \
+  build/jazzy/plugins/ros2_jazzy/robot_mcap_ros2_bench \
+  build/jazzy/plugins/ros2_jazzy/librobot_mcap_ros2_source.so \
+  build/jazzy/ros2-bench-real 1 1 5
+```
+
+realistic 模式忽略第 4、5 个参数。`ALLOW_DROP=1` 用于超过零丢包能力的画像；默认情况下有丢包会非零退出。
+
+5 次中位数：
+
+| 实现 | 发布 | 录制 (min-max) | 丢弃 (min-max) | payload MiB/s | MCAP bytes | session bytes | stop ms 中位数 (min-max) |
+|---|---|---|---|---|---|---|---|
+| 自研 | 2,100 | 2,087 (2,072-2,090) | 13 (10-28) | 162.43 | 839,315,488 | 839,327,190 | 30.2 (25.1-35.6) |
+| rosbag2 | 2,100 | 2,082 (2,053-2,085) | 18 (15-47) | 162.43 | 835,426,692 | 835,434,735 | 38.1 (37.0-39.7) |
+
+- 这个画像在 WSL 的 9p 输出上超过零丢包能力，丢的几乎都是相机帧。5 次里 run-2 自研前雷达丢 1 条，run-5 rosbag2 前雷达丢 1 条；关节和底盘完整。
+- 中位数上自研录得略多、丢得略少，但两级区间重叠。自研丢 10-28 条，rosbag2 丢 15-47 条，不构成稳定优势，也不是吞吐上限结论。
+- rosbag2 的 MCAP 更小，是因为它少录了消息，不能直接当开销差异。
+- 停止口径与上面的单 topic 表相同，不能比倍数。
+- 原始日志在 `build/jazzy/ros2-bench-5-real/`，不进仓库。
+- 单 topic 和实际画像的数字来自同一个 Release 二进制，`bench_sha256=281b72c1ea1b...`。每组 run 的 `env.txt` 记录 bench 和 module SHA；脚本 SHA 从当前版本开始记录。
+
 ## 暂不覆盖
 
-- ROS 2 和 DDS 吞吐。现有 `ros2_record_replay` 只验证正确性。
-- rosbag2 storage plugin 对比。
+- 精确的 ROS 2 丢包阈值（125 MiB/s 零丢包，162.43 MiB/s 实际画像开始丢相机帧）和 DDS 实现矩阵。
+- ROS 2 录制路径的 CPU 和峰值内存。
 - 压缩、分卷、Chunk 大小和 CRC。
-- CPU 和峰值内存。

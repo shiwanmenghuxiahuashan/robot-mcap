@@ -3,7 +3,7 @@
 状态　2026-11-29，已实施。R1 到 R6 已在 `main` 工作区完成，改动已 stage 未提交；测试 4/4 通过，benchmark 基线已记录。下面的勾选框保留为原始实施清单，验收证据见 [docs/validation/v1.md](../../validation/v1.md)。
 目标　分三块交付。第一，把 `src/` 从 DDD 层目录改为按业务能力命名的模块目录。第二，增加核心录制/重放 mock 测试，证明不依赖 ROS 也能产出可读回的会话。第三，增加可复现的核心 benchmark，记录吞吐、提交延迟和停止耗时基线。库行为、v1 文件格式、公共 API 不变。
 范围　`src/` 目录与私有 include、`CMakeLists.txt`、`tests/` 的共享测试支撑与新增集成测试、`benchmarks/`、README 与架构/验证文档。
-非目标　新增或修改公共 API；改变录制、插件、会话格式行为；拆分 CMake 目标；改动 `plugins/ros2_jazzy` 的源文件；ROS 2 与 rosbag2 的对比基准。
+非目标　新增或修改公共 API；改变录制、插件、会话格式行为；拆分 CMake 目标；改动 `plugins/ros2_jazzy` 的源文件；ROS 2 与 rosbag2 的对比基准（后续已补，见 5.4）。
 
 ## 0. 结论
 
@@ -323,10 +323,10 @@ benchmark 不注册为 CTest。`ROBOT_MCAP_BUILD_BENCHMARKS=OFF` 时构建不受
 
 ### 5.4 暂不覆盖
 
-- ROS 2 benchmark。现有 `ros2_record_replay` 已经验证真实录制和回放，但吞吐测试需要 Jazzy、DDS、合成发布者和订阅者，单独排期。
-- 与 rosbag2 storage plugin 的对比。先有自研基准，再谈对比。
+- 精确的 ROS 2 丢包阈值和 DDS 实现矩阵。`benchmarks/ros2_bench.cpp` 和 `ros2_compare.sh` 已覆盖 1 KiB/2 kHz、64 KiB/2 kHz 和实际 10 topic 画像（420 msg/s，约 162.4 MiB/s）；前两档零丢包，实际画像两边开始丢相机帧，自研中位 13 条、rosbag2 中位 18 条。
+- ROS 2 录制路径的 CPU 和峰值内存。
 - 压缩、分卷、Chunk 大小和 CRC 的对比。这会改变写入配置，属于功能变更。
-- CPU 和峰值内存。跨平台采集成本高，先记录吞吐、延迟和停止耗时。
+- 核心路径的 CPU 和峰值内存。跨平台采集成本高，先记录吞吐、延迟和停止耗时。
 
 ## 6. PR 计划
 
