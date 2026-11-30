@@ -346,10 +346,18 @@ private:
       // 字节，因此回调不保存它。index 是 apply() 时 topics_ 的固定下标。
       state.subscription = node_->create_generic_subscription(
           state.option.topic, state.option.type, state.option.qos.to_rclcpp(),
+#ifdef ROBOT_MCAP_ROS2_HUMBLE
+          [this, index](std::shared_ptr<rclcpp::SerializedMessage> message) {
+            // Humble generic subscriptions do not expose middleware timestamps.
+            const rclcpp::MessageInfo info{rmw_message_info_t{}};
+            on_message(index, message, info);
+          });
+#else
           [this, index](std::shared_ptr<rclcpp::SerializedMessage> message,
                         const rclcpp::MessageInfo& info) {
             on_message(index, message, info);
           });
+#endif
     } catch (const std::exception& exception) {
       diagnostics_->add({"ros2_subscription_failed", "error", state.option.topic,
                          now_ns(), exception.what(), "skip_topic"});
