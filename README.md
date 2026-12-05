@@ -8,6 +8,13 @@ for the on-disk format. Module layout and dependency rules are in
 [docs/validation/v1.md](docs/validation/v1.md), and performance baselines are in
 [benchmarks/README.md](benchmarks/README.md).
 
+For a guided usage tour, ROS 2 integration steps, and known pitfalls, see
+[docs/tutorials/best-practices.md](docs/tutorials/best-practices.md). For a
+chapter-by-chapter C++ tour, see
+[docs/tutorials/modern-cpp-robot-mcap.md](docs/tutorials/modern-cpp-robot-mcap.md).
+For runnable code that builds the recording stack one layer at a time, see
+[examples/README.md](examples/README.md).
+
 ## Build and test
 
 ```sh
@@ -96,9 +103,10 @@ runtime.stop();
   verified before a dependent applies. Then all plugins `activate()` in the same order,
   so sources only start producing after the recording flow has passed prechecks and
   started the core.
-- Sources require `IMessageSink` and `IRecordingStatus`; only the recording flow
-  receives `IRecordingSink` (start/stop control). The flow provides the message-only
-  view to sources.
+- Sources require `IMessageSink` and `IRecordingStatus`; the recording flow is the
+  only plugin intended to receive `IRecordingSink` (start/stop control). The flow
+  provides the message-only view to sources, but the runtime does not enforce the
+  role boundary.
 - Shutdown runs all stop actions, then all waits, then all finalizes, then all cleanup
   and service registrations, in reverse initialization order. The recording flow stops
   the core last, after sources have flushed their final messages.
@@ -139,10 +147,10 @@ ctest --test-dir build/jazzy -R '^ros2_record_replay$' --output-on-failure
   type and payload.
 
 This is an adapter-only implementation: the MCAP header profile stays empty and
-per-channel QoS/type-hash metadata lives in `metadata.yaml` rather than MCAP Channel
-metadata; the manifest `ros2_replay` fields are filled after the core publishes the
-manifest. If a consumer requires the MCAP ROS 2 profile or embedded channel metadata,
-add the corresponding minimal core fields.
+per-channel QoS metadata lives in `metadata.yaml` rather than MCAP Channel metadata;
+the type hash is left empty; the manifest `ros2_replay` fields are filled after the
+core publishes the manifest. If a consumer requires the MCAP ROS 2 profile or embedded
+channel metadata, add the corresponding minimal core fields.
 
 ## Research
 
@@ -213,9 +221,13 @@ claiming confirmation.
 
 建议阅读顺序
 
+先跑一遍 [examples/README.md](examples/README.md) 的四个示例，再按下面的顺序读源码。
+
 1. include/robot_mcap/ 六个公共头，先看调用契约。
 2. src/recorder/，并发、队列和停止协议最重。
 3. src/session/，对照 docs/contracts/session-v1.md。
 4. src/recording_flow/ 和 src/plugin_runtime/。
 5. plugins/ros2_jazzy/。
-6. tests/，最后 benchmarks/。
+6. 接入最佳实践与完整示例：[docs/tutorials/best-practices.md](docs/tutorials/best-practices.md)。
+7. 分章节 C++ 教程：[docs/tutorials/modern-cpp-robot-mcap.md](docs/tutorials/modern-cpp-robot-mcap.md)。
+8. tests/，最后 benchmarks/。

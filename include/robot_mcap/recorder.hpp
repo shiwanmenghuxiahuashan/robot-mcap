@@ -36,8 +36,9 @@ struct RecorderOptions {
   // 1–64 个 ASCII 字母、数字、下划线或连字符，首字符必须是字母或数字。
   // 目录已存在时启动失败，旧会话不会被复用或覆盖。
   std::string session_id;
-  // 队列中等待的载荷字节上限。正在写入的消息不再计数，因此常驻内存上限是
-  // 这个值再加一条消息。会超出上限的提交立即返回 SubmitError::QueueFull。
+  // 队列中等待的载荷字节上限。正在写入的消息不再计数。Item、deque 和分配器
+  // 开销不计入，所以进程内存会高于这个值，小消息多时差距更大。会超出上限的
+  // 提交立即返回 SubmitError::QueueFull。
   std::uint64_t queue_byte_limit = 64ULL * 1024 * 1024;
   // MCAP 数据文件的打开选项；其中的 file_system 会被下面的 file_system 覆盖。
   FileOptions file_options;

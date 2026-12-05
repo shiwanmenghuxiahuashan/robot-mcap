@@ -124,6 +124,13 @@ if(ROBOT_MCAP_WITH_ROS2)
   add_subdirectory(plugins/ros2_jazzy)
 endif()
 
+# 可运行的教学示例，按层拆成四个可执行文件，不注册 CTest。
+# 必须在 ROS 插件子目录之后加入，04 示例依赖那里的 adapter 和原生模块 target。
+option(ROBOT_MCAP_BUILD_EXAMPLES "Build runnable examples" OFF)
+if(ROBOT_MCAP_BUILD_EXAMPLES)
+  add_subdirectory(examples)
+endif()
+
 if(ROBOT_MCAP_BUILD_BENCHMARKS)
   # core_bench 复用 tests/support 的 mock 和会话读回代码，所以把 tests 加进 include 路径。
   add_executable(robot_mcap_core_bench benchmarks/core_bench.cpp)
