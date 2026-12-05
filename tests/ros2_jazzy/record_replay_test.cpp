@@ -417,7 +417,11 @@ void test_record_and_replay(const std::filesystem::path& root,
   CHECK(metadata.find("/test/late") != std::string::npos);
   CHECK(metadata.find("/test/best_effort") != std::string::npos);
   CHECK(metadata.find("std_msgs/msg/Int32") != std::string::npos);
+#ifdef ROBOT_MCAP_ROS2_HUMBLE
+  CHECK(metadata.find("reliability: 2") != std::string::npos);
+#else
   CHECK(metadata.find("reliability: best_effort") != std::string::npos);
+#endif
   CHECK(metadata.find("/test/unselected") == std::string::npos);
 
   const auto manifest = nlohmann::json::parse(

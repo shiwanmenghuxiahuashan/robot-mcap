@@ -12,6 +12,7 @@
 #include <mcap/reader.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/serialization.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -228,6 +229,9 @@ int run_publisher(const std::string& topic, std::size_t payload_bytes, double ra
   const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now() - start)
                            .count();
+  if (!publisher->wait_for_all_acked(std::chrono::seconds(10))) {
+    throw std::runtime_error("publisher ACK timeout");
+  }
   std::cout << "publisher published=" << published
             << " bytes=" << published * payload_bytes << " elapsed_ns=" << elapsed
             << '\n';
@@ -380,6 +384,11 @@ int run_publisher_realistic(double duration_s, double wait_s) {
   const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now() - start)
                            .count();
+  for (const auto& publisher : publishers) {
+    if (!publisher->wait_for_all_acked(std::chrono::seconds(10))) {
+      throw std::runtime_error("realistic publisher ACK timeout");
+    }
+  }
   std::uint64_t total = 0;
   std::uint64_t bytes = 0;
   for (const auto& job : jobs) {
@@ -515,6 +524,43 @@ int run_record_ours_realistic(const std::filesystem::path& module_path,
   return record_with_source(module_path, output_dir, record_s, std::move(options));
 }
 
+int verify_single(const std::filesystem::path& directory, const std::string& topic,
+                  std::size_t payload, std::uint64_t published) {
+  std::vector<bool> seen(published, false);
+  std::uint64_t recorded = 0;
+  rclcpp::Serialization<std_msgs::msg::UInt8MultiArray> serialization;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
+    if (entry.path().extension() != ".mcap") continue;
+    mcap::McapReader reader;
+    const auto opened = reader.open(entry.path().string());
+    if (!opened.ok()) throw std::runtime_error(opened.message);
+    for (const auto& view : reader.readMessages([](const mcap::Status& status) {
+           throw std::runtime_error(status.message);
+         })) {
+      if (view.channel->topic != topic) throw std::runtime_error("unexpected topic");
+      rclcpp::SerializedMessage serialized(view.message.dataSize);
+      auto& raw = serialized.get_rcl_serialized_message();
+      std::memcpy(raw.buffer, view.message.data, view.message.dataSize);
+      raw.buffer_length = view.message.dataSize;
+      std_msgs::msg::UInt8MultiArray message;
+      serialization.deserialize_message(&serialized, &message);
+      if (message.data.size() != payload || payload < 8) throw std::runtime_error("payload size");
+      std::uint64_t sequence;
+      std::memcpy(&sequence, message.data.data(), sizeof(sequence));
+      if (sequence >= published || seen[sequence]) throw std::runtime_error("duplicate/invalid sequence");
+      if (!std::all_of(message.data.begin()+8, message.data.end(),
+                       [](std::uint8_t value) { return value == 0xA5; })) {
+        throw std::runtime_error("payload corruption");
+      }
+      seen[sequence] = true;
+      ++recorded;
+    }
+  }
+  std::cout << "verified recorded=" << recorded << " missing=" << published-recorded
+            << " duplicates=0 corrupt=0\n";
+  return recorded > 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -525,10 +571,15 @@ int main(int argc, char** argv) {
                 << "  ros2_bench record-ours <module_path> <output_dir> <topic> <record_s>\n"
                 << "  ros2_bench publish-realistic <duration_s> <wait_s>\n"
                 << "  ros2_bench record-ours-realistic <module_path> <output_dir> <record_s>\n"
-                << "  ros2_bench list-topics\n";
+                << "  ros2_bench list-topics\n"
+                << "  ros2_bench verify-single <directory> <topic> <payload> <published>\n";
       return 2;
     }
     const std::string mode = argv[1];
+    if (mode == "verify-single") {
+      if (argc != 6) throw std::runtime_error("verify-single <directory> <topic> <payload> <published>");
+      return verify_single(argv[2], argv[3], std::stoull(argv[4]), std::stoull(argv[5]));
+    }
     if (mode == "list-topics") {
       // 输出被 ros2_compare.sh 用来取 realistic topic 列表，脚本不复制 topic 名。
       for (const auto& spec : realistic_topics()) {

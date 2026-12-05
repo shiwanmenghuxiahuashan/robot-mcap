@@ -6,6 +6,9 @@
 #include <rosbag2_storage/bag_metadata.hpp>
 #include <rosbag2_storage/metadata_io.hpp>
 #include <rosbag2_storage/topic_metadata.hpp>
+#ifdef ROBOT_MCAP_ROS2_HUMBLE
+#include <rosbag2_transport/qos.hpp>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -248,7 +251,9 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     // relative_file_paths/files 指向会话目录内的真实文件；starting_time 为
     // Unix epoch 纳秒，duration 为纳秒；compression_* 空串表示未压缩；
     // ros_distro 固定 jazzy。bag_size 按 Jazzy 头文件说明不会序列化。
+#ifndef ROBOT_MCAP_ROS2_HUMBLE
     metadata.version = 9;
+#endif
     metadata.bag_size = std::filesystem::file_size(data_path);
     metadata.storage_identifier = "mcap";
     metadata.relative_file_paths = {relative_path};
@@ -260,8 +265,10 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
     metadata.message_count = statistics->messageCount;
     metadata.compression_format = "";
     metadata.compression_mode = "";
+#ifndef ROBOT_MCAP_ROS2_HUMBLE
     metadata.custom_data = {};
     metadata.ros_distro = "jazzy";
+#endif
 
     // offered_qos_profiles 写的是配置中的订阅 QoS，不是发布端实际 QoS；
     // channel 对应的 topic 不在配置里时回退默认 Ros2Qos。重复配置同名 topic
@@ -280,7 +287,9 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
               [](const auto& left, const auto& right) { return left.first < right.first; });
     for (const auto& [channel_id, channel] : ordered_channels) {
       rosbag2_storage::TopicMetadata topic;
+#ifndef ROBOT_MCAP_ROS2_HUMBLE
       topic.id = channel_id;
+#endif
       topic.name = channel->topic;
       topic.serialization_format = channel->messageEncoding;
       // type 取 MCAP Schema 的 name（ROS 全名）。无 Schema 的 channel 会留下
@@ -293,8 +302,15 @@ Status Ros2MetadataWriter::write(const std::filesystem::path& session_directory,
       // 序列化后包含完整策略列表和默认值。type_description_hash 保持空：
       // 核心不写 REP-2011 类型哈希，rosbag2 自录文件这里通常是 RIHS01_...。
       const auto qos = qos_by_topic.find(channel->topic);
+#ifndef ROBOT_MCAP_ROS2_HUMBLE
       topic.offered_qos_profiles.push_back(
           qos == qos_by_topic.end() ? Ros2Qos{}.to_rclcpp() : qos->second.to_rclcpp());
+#else
+      YAML::Node profiles(YAML::NodeType::Sequence);
+      profiles.push_back(rosbag2_transport::Rosbag2QoS(
+          qos == qos_by_topic.end() ? Ros2Qos{}.to_rclcpp() : qos->second.to_rclcpp()));
+      topic.offered_qos_profiles = YAML::Dump(profiles);
+#endif
       // 计数来自 MCAP Statistics 的 channelMessageCounts，缺失条目按 0 处理。
       std::size_t count = 0;
       const auto count_entry = statistics->channelMessageCounts.find(channel_id);

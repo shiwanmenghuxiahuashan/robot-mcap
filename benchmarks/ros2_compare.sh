@@ -148,6 +148,12 @@ script_sha=$(sha256sum "$0" 2>/dev/null | cut -d' ' -f1 || true)
   echo "module_sha256=${module_sha:-unknown}"
   echo "script_sha256=${script_sha:-unknown}"
   echo "profile=$PROFILE"
+
+  echo "ros_distro=${ROS_DISTRO:-unknown}"
+  echo "order=${ORDER:-ours-first}"
+  echo "storage_config=${STORAGE_CONFIG:-default}"
+  echo "cache_bytes=${CACHE_BYTES:-default}"
+  echo "verify_payload=${VERIFY_PAYLOAD:-0}"
   echo "build_type=${build_type:-unknown}"
   echo "compiler=$(c++ --version 2>/dev/null | head -1)"
   echo "rmw=${RMW_IMPLEMENTATION:-default}"
@@ -209,11 +215,24 @@ run_ours() {
 run_rosbag2() {
   local dir="$OUT/rosbag2"
   rm -rf "$dir"
+  local -a record_flags=(--disable-keyboard-controls)
+  local -a topic_flags=(--topics)
+  local -a storage_flags=()
+  if [[ -n "${STORAGE_CONFIG:-}" ]]; then
+    storage_flags+=(--storage-config-file "$STORAGE_CONFIG")
+  fi
+  if [[ -n "${CACHE_BYTES:-}" ]]; then
+    storage_flags+=(--max-cache-size "$CACHE_BYTES")
+  fi
+  if [[ "${ROS_DISTRO:-}" == "humble" ]]; then
+    record_flags=()
+    topic_flags=()
+  fi
   if [[ "$PROFILE" == "realistic" ]]; then
-    ros2 bag record -s mcap --disable-keyboard-controls -o "$dir" \
-      --topics "${REALISTIC_TOPICS[@]}" >"$OUT/rosbag2.rec" 2>&1 &
+    ros2 bag record -s mcap "${storage_flags[@]}" "${record_flags[@]}" -o "$dir" \
+      "${topic_flags[@]}" "${REALISTIC_TOPICS[@]}" >"$OUT/rosbag2.rec" 2>&1 &
   else
-    ros2 bag record -s mcap --disable-keyboard-controls -o "$dir" --topics "$TOPIC" \
+    ros2 bag record -s mcap "${storage_flags[@]}" "${record_flags[@]}" -o "$dir" "${topic_flags[@]}" "$TOPIC" \
       >"$OUT/rosbag2.rec" 2>&1 &
   fi
   local recorder=$!
@@ -254,10 +273,14 @@ if [[ "$PROFILE" == "realistic" ]]; then
 else
   echo "=== ours: ${PAYLOAD} bytes at ${RATE} Hz for ${DURATION}s, window ${RECORD_SECONDS}s ==="
 fi
-run_ours
-
-echo "=== rosbag2: same load ==="
-run_rosbag2
+if [[ "${ORDER:-ours-first}" == "rosbag2-first" ]]; then
+  run_rosbag2
+  run_ours
+else
+  run_ours
+  echo "=== rosbag2: same load ==="
+  run_rosbag2
+fi
 
 # 从两边日志取总量行；缺任何一行都说明发布者或录制器没有正常跑完。
 ours_pub=$(grep '^publisher ' "$OUT/ours.pub" | head -1)
@@ -322,6 +345,12 @@ if grep -q '^publisher_topic ' "$OUT/ours.pub"; then
       exit 1
     fi
   done
+fi
+
+if [[ "$PROFILE" == "single" && "${VERIFY_PAYLOAD:-0}" == "1" ]]; then
+  "$BENCH" verify-single "$OUT/ours" "$TOPIC" "$PAYLOAD" "$ours_published" > "$OUT/ours.verify"
+  "$BENCH" verify-single "$OUT/rosbag2" "$TOPIC" "$PAYLOAD" "$rosbag2_published" > "$OUT/rosbag2.verify"
+  cat "$OUT/ours.verify" "$OUT/rosbag2.verify"
 fi
 
 # 总量校验两种模式都执行；单 topic 模式没有 per-topic 行，只靠这里兜底。

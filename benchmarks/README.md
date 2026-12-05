@@ -178,3 +178,65 @@ realistic 模式忽略第 4、5 个参数。`ALLOW_DROP=1` 用于超过零丢包
 - 精确的 ROS 2 丢包阈值（125 MiB/s 零丢包，162.43 MiB/s 实际画像开始丢相机帧）和 DDS 实现矩阵。
 - ROS 2 录制路径的 CPU 和峰值内存。
 - 压缩、分卷、Chunk 大小和 CRC。
+
+## Humble 本机对照
+
+适配层支持 ROS Humble 的消息 CMake targets、version 5 metadata 和 QoS YAML。
+Humble 的 GenericSubscription 不提供 MessageInfo，因此自研路径使用接收入口时间，
+publish_time 回填并写入时间旁路；这与 Jazzy 路径的开销不同。
+
+在 source `/opt/ros/humble/setup.bash` 后，按上面的 Release 构建步骤启用 ROS，
+将构建目录替换为 `build/humble`。Humble 兼容层额外依赖 `rosbag2_transport`，
+用于官方 QoS 序列化。集成测试包含 `ros2 bag info/play` 和独立载荷核对。
+
+```sh
+export ROS_LOG_DIR=/tmp/robot-mcap-humble-logs
+export ROS_DOMAIN_ID=173
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+bash benchmarks/ros2_repeat.sh build/humble build/humble/new-comparison 5
+```
+
+重复脚本要求输出目录不存在，依次测 64 KiB / 2 kHz 和十 topic 画像，每档 5 秒，
+逐轮交替两边先后顺序。允许丢包以保留完整对照结果，查看每个日志末尾的 rec/drop 列。
+它比较当前配置的完整录制链路，不测纯存储极限、CPU/RSS 或长期稳定性。
+本次本机测量见 [Humble 报告](../docs/reports/2026-11-30-humble-comparison.md)。
+
+## 无 DDS 的直接存储对照
+
+Humble Release 构建开启 benchmark 后会生成 `robot_mcap_storage_compare`。
+它直接比较 `McapFile` 与已安装的 MCAP storage 插件，不包含 Recorder 队列或 DDS。
+
+```sh
+python3 benchmarks/storage_repeat.py \
+  build/humble-verified/plugins/ros2_jazzy/robot_mcap_storage_compare \
+  build/storage-comparison/new-formal --mib 4096 --rounds 5
+```
+
+每次输出目录必须不存在。统一 1 MiB chunk、无压缩、CRC 和索引；输出逐条读回，
+验证载荷、时间戳、顺序及实际 chunk CRC。计时包括打开至关闭，fsync 模式额外同步数据文件。
+CSV 记录吞吐、写入/收尾分段、CPU 秒、读回前峰值 RSS。验证成功后删除该次数据文件，保留 CSV。
+`--ablation` 只关闭 rosbag2 chunk CRC，用于原因诊断，不能与 CRC 开启的结果直接评胜负。
+本机结果及依赖版本限制见 [直接存储报告](../docs/reports/2026-11-30-storage-comparison.md)。
+
+## 持续 ROS 负载筛查
+
+```sh
+export ROS_LOG_DIR=/tmp/robot-mcap-humble-logs
+export ROS_DOMAIN_ID=175
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+bash benchmarks/ros2_scan.sh build/humble-verified build/storage-comparison/new-scan 60
+```
+
+64 KiB 消息，按 2000/4000/8000 Hz 各测一组双方配对，属于筛查，不能作为五轮确认的零丢包上限。
+发布端退出前等待 ACK；读回反序列化每条消息，检查序号缺失、重复及 payload 损坏。
+双方统一 chunk/CRC/索引，无压缩。rosbag2 cache 设为每缓冲 32 MiB（双缓冲约 64 MiB），
+自研队列预算为 64 MiB；容器、在途消息和 MCAP buffer 的成本不同，不表示 RSS 完全相同。
+每档保留录制产物，需要约数十 GiB 空间。单 topic 比较脚本支持
+`VERIFY_PAYLOAD=1`、`STORAGE_CONFIG=<yaml>`、`CACHE_BYTES=<bytes>`。
+
+## 相同 MCAP 版本对照
+
+使用 `benchmarks/same_mcap/build.sh` 从本地 rosbag2 的 0.15.16 tag 导出原版 Humble 插件，
+在项目内构建依赖相同 MCAP 的独立 overlay。不会覆盖系统插件。构建及运行命令、
+加载证明和五轮结果见 [同版报告](../docs/reports/2026-11-30-same-mcap-comparison.md)。
+`ROBOT_MCAP_BENCH_EXPECT_LIBRARY=mcap-cpp/2.2.0` 会在逐条读回前验证实际文件版本。
