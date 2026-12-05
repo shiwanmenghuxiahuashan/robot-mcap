@@ -70,16 +70,23 @@ int print_error(const robot_mcap::Status& status) {
 int main(int argc, char** argv) {
   const std::filesystem::path root =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(".");
+
   const std::filesystem::path parent = root / "01-core";
 
   // start() 独占创建会话目录，同名的旧目录会让它失败。示例直接删掉上一次的结果，
   // 这样重复运行不需要手动清理。
+
   std::error_code ignored;
+
   std::filesystem::remove_all(parent / "session", ignored);
+
   // 示例自己打印失败原因，不用会抛异常的 create_directories 重载。
   std::error_code create_error;
+
   std::filesystem::create_directories(parent, create_error);
+
   if (create_error) {
+    
     std::cerr << "cannot create " << parent.string() << ": "
               << create_error.message() << '\n';
     return 1;
