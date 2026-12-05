@@ -1,0 +1,23 @@
+# Doxygen 配置：只检查 include/robot_mcap 下的公共头。
+# 安装 doxygen 后在仓库根目录运行：
+#   doxygen Doxyfile
+# 输出在 build/doxygen，已被 .gitignore 忽略。
+
+PROJECT_NAME           = robot-mcap
+OUTPUT_DIRECTORY       = build/doxygen
+INPUT                  = include/robot_mcap
+FILE_PATTERNS          = *.hpp
+RECURSIVE              = NO
+
+# 只为公共头生成文档；私有实现不在 include 下。
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+
+# 漏写成员、参数或标签错误都当作失败。旧版 Doxygen 可用 grep 检查警告。
+WARN_IF_UNDOCUMENTED   = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = YES
+
+GENERATE_HTML          = YES
+GENERATE_XML           = NO
+QUIET                  = NO
