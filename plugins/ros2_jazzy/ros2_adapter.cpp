@@ -1,5 +1,11 @@
 #include "ros2_adapter.hpp"
 
+#ifdef ROBOT_MCAP_ROS2_HUMBLE
+#include <rosbag2_transport/qos.hpp>
+#else
+#include <rosbag2_storage/qos.hpp>
+#endif
+
 #include <utility>
 
 namespace robot_mcap::ros2 {
@@ -21,6 +27,20 @@ rclcpp::QoS Ros2Qos::to_rclcpp() const {
     qos.transient_local();
   }
   return qos;
+}
+
+// 用本发行版自带的序列化器，保证和 rosbag2 自己写 MCAP 时的格式一致：
+// Humble 走 rosbag2_transport 的 YAML 编码（整数策略），Jazzy 走
+// rosbag2_storage 的 version 9 格式（字符串策略）。读取端两种都接受，
+// 同发行版写出/读回则完全对称。
+std::string offered_qos_profiles_yaml(const Ros2Qos& qos) {
+#ifdef ROBOT_MCAP_ROS2_HUMBLE
+  YAML::Node profiles(YAML::NodeType::Sequence);
+  profiles.push_back(rosbag2_transport::Rosbag2QoS(qos.to_rclcpp()));
+  return YAML::Dump(profiles);
+#else
+  return rosbag2_storage::serialize_rclcpp_qos_vector({qos.to_rclcpp()}, 9);
+#endif
 }
 
 void Ros2DiagnosticsLog::add(Ros2Diagnostic diagnostic) {

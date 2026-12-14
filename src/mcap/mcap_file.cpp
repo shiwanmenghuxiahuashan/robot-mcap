@@ -72,6 +72,17 @@ bool same_schema(const std::optional<SchemaSpec>& first, const std::optional<Sch
          first->data == second->data;
 }
 
+// 把 ChannelSpec::metadata 转成上游的 KeyValueMap。空 key 或非 UTF-8 的 key/value
+// 会让 MCAP 写出损坏记录，在注册入口就拒绝。
+bool valid_channel_metadata(const std::map<std::string, std::string>& metadata) {
+  for (const auto& [key, value] : metadata) {
+    if (key.empty() || !detail::valid_utf8(key) || !detail::valid_utf8(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // MCAP 字符串字段带 uint32 长度前缀且必须是 UTF-8，因此非空、长度可表示、
 // 且通过 UTF-8 校验才能写入。topic 和 encoding 共用这条规则。
 bool valid_mcap_text(std::string_view value) {
@@ -169,8 +180,9 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
   // Schema 的原始字节只受长度上限约束。
   if (!valid_mcap_text(spec.topic) || !valid_mcap_text(spec.message_encoding) ||
       (spec.schema && (!valid_mcap_text(spec.schema->name) || !valid_mcap_text(spec.schema->encoding) ||
-                       spec.schema->data.size() > max_field_size))) {
-    return impl_->error("register_channel", "invalid topic, encoding or schema");
+                       spec.schema->data.size() > max_field_size)) ||
+      !valid_channel_metadata(spec.metadata)) {
+    return impl_->error("register_channel", "invalid topic, encoding, schema or metadata");
   }
   const auto existing = std::find_if(impl_->channels.begin(), impl_->channels.end(),
                                      [&](const auto& entry) { return entry.topic == spec.topic; });
@@ -179,7 +191,7 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
     // 任一字段不同都拒绝，避免同一 topic 在同一文件里混用两种含义。
     if (existing->message_encoding != spec.message_encoding ||
         existing->publish_time_policy != spec.publish_time_policy ||
-        !same_schema(existing->schema, spec.schema)) {
+        !same_schema(existing->schema, spec.schema) || existing->metadata != spec.metadata) {
       return impl_->error("register_channel", "topic already has a different description");
     }
     // 复用路径用本地索引 + 1 重建 ID，必须与首次注册时上游分配的 channel.id 一致；
@@ -199,7 +211,8 @@ Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
       impl_->writer.addSchema(schema);
       schema_id = schema.id;
     }
-    mcap::Channel channel(spec.topic, spec.message_encoding, schema_id);
+    mcap::Channel channel(spec.topic, spec.message_encoding, schema_id,
+                          mcap::KeyValueMap(spec.metadata.begin(), spec.metadata.end()));
     impl_->writer.addChannel(channel);
     impl_->channels.push_back(spec);
     id = channel.id;

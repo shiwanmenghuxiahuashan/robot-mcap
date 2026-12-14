@@ -49,6 +49,13 @@ bool valid_channel_spec(const ChannelSpec& spec) {
       return false;
     }
   }
+  // metadata 的 key 和 value 都进入 MCAP 的 uint32 长度字段；空 key 无法表达。
+  for (const auto& [key, value] : spec.metadata) {
+    if (key.empty() || key.size() > max_field_size || value.size() > max_field_size ||
+        !valid_utf8(key) || !valid_utf8(value)) {
+      return false;
+    }
+  }
   return true;
 }
 

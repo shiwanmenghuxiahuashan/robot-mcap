@@ -125,7 +125,7 @@ Status Recorder::Impl::register_channel(const ChannelSpec& spec, ChannelId& id) 
   }
   // 公共 API 层面的形状校验；McapFile 内部还会按 MCAP 文本约束复核一次。
   if (!detail::valid_channel_spec(spec)) {
-    return {"register_channel", session_directory, "invalid topic, encoding or schema"};
+    return {"register_channel", session_directory, "invalid topic, encoding, schema or metadata"};
   }
   const Status status = writer->register_channel(spec, id);
   if (!status.ok()) {

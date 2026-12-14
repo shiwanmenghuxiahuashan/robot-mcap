@@ -328,11 +328,13 @@ private:
     // CDR 载荷不统一携带可用的时间字段，适配层也不解码消息；发布时间只能
     // 来自 rmw source timestamp。用 PerMessage 允许部分消息有源时间、其余由
     // 核心回填 log_time 并在 timing.ndjson 标记回填行。
+    // metadata 带 offered_qos_profiles：metadata.yaml 不在时（例如只拷贝了
+    // .mcap），rosbag2 从 Channel 记录里恢复回放 QoS。
     const robot_mcap::ChannelSpec spec{
         state.option.topic, "cdr",
-        robot_mcap::SchemaSpec{state.schema.type, state.schema.encoding,
-                               state.schema.data},
-        robot_mcap::PublishTimePolicy::PerMessage};
+        robot_mcap::SchemaSpec{state.schema.type, state.schema.encoding, state.schema.data},
+        robot_mcap::PublishTimePolicy::PerMessage,
+        {{"offered_qos_profiles", offered_qos_profiles_yaml(state.option.qos)}}};
     const Status registered = sink_->register_channel(spec, state.channel);
     if (!registered.ok()) {
       diagnostics_->add({"ros2_channel_registration_failed", "error",

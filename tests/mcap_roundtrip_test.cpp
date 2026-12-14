@@ -49,6 +49,7 @@ void test_roundtrip(const std::filesystem::path& directory) {
     "/sensor/temperature", "json",
     SchemaSpec{"Temperature", "jsonschema", std::string(schema_data)},
     PublishTimePolicy::SourceRequired,
+    {{"offered_qos_profiles", "- reliability: 1"}},
   };
   ChannelId temperature_id = 0;
   require(writer.register_channel(temperature, temperature_id));
@@ -59,6 +60,10 @@ void test_roundtrip(const std::filesystem::path& directory) {
   changed.message_encoding = "raw";
   require(!writer.register_channel(changed, duplicate_id).ok(),
           "changed encoding must not reuse the topic");
+  auto changed_metadata = temperature;
+  changed_metadata.metadata["offered_qos_profiles"] = "- reliability: 2";
+  require(!writer.register_channel(changed_metadata, duplicate_id).ok(),
+          "changed metadata must not reuse the topic");
 
   ChannelId raw_id = 0;
   require(writer.register_channel({"/sensor/raw", "raw", std::nullopt}, raw_id));
@@ -87,6 +92,8 @@ void test_roundtrip(const std::filesystem::path& directory) {
   require(it != messages.end(), "temperature message missing");
   require(it->channel->topic == "/sensor/temperature" && it->channel->messageEncoding == "json",
           "temperature channel changed");
+  require(it->channel->metadata == mcap::KeyValueMap{{"offered_qos_profiles", "- reliability: 1"}},
+          "channel metadata changed");
   require(it->schema && it->schema->name == "Temperature" && it->schema->encoding == "jsonschema",
           "schema description changed");
   require(std::string_view(reinterpret_cast<const char*>(it->schema->data.data()),

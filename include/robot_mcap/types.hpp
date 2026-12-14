@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,12 +64,15 @@ struct SourceClock {
 
 // 注册通道的描述。topic 和 message_encoding 必须非空且是 UTF-8，最长 2^32-1 字节。
 // 同一会话内用相同 topic 和完全相同的描述重复注册会复用已有通道；
-// 编码、Schema 或发布策略有任何差异都拒绝混写。
+// 编码、Schema、发布策略或 metadata 有任何差异都拒绝混写。
+// metadata 原样写进 MCAP Channel 记录，供不认识 manifest.json 的读取端使用。
+// ROS 2 适配层用它携带 offered_qos_profiles，这样只拿到 .mcap 时 QoS 也不丢。
 struct ChannelSpec {
   std::string topic;
   std::string message_encoding;
   std::optional<SchemaSpec> schema;
   PublishTimePolicy publish_time_policy = PublishTimePolicy::LogTimeOnly;
+  std::map<std::string, std::string> metadata;
 };
 
 // 一次提交的只读视图。data 只在调用返回前有效，submit_copy() 会立即复制；

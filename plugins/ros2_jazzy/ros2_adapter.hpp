@@ -36,6 +36,11 @@ struct Ros2Qos {
   rclcpp::QoS to_rclcpp() const;
 };
 
+// 生成 offered_qos_profiles 的 YAML 文本：单元素序列，字段与 rosbag2 自录
+// 文件一致。同一份文本写进 MCAP Channel metadata 和 metadata.yaml，
+// 只拿到 .mcap 的读取端也能恢复回放 QoS。
+std::string offered_qos_profiles_yaml(const Ros2Qos& qos);
+
 // 单个 topic 的录制配置。type 为 ROS 全名 pkg/msg/Type；required 缺失会让
 // 预检失败；allow_late 只对 required topic 有意义，允许它在录制开始后才
 // 出现；qos 是订阅 QoS，当前不与发布端实际 QoS 做兼容性检查。
