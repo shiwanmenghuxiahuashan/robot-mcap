@@ -11,26 +11,26 @@
 
 namespace {
 
-// 只打印前 12 字节，足够看清 01 的文本载荷，又不会淹没后面的消息。
-std::string to_hex(const std::byte* data, std::size_t size) {
-    static constexpr char digits[] = "0123456789abcdef";
-    const std::size_t     shown    = size < 12 ? size : 12;
-    std::string           text;
-    for (std::size_t index = 0; index < shown; ++index) {
-        const auto value = static_cast<unsigned>(data[index]);
-        text.push_back(digits[value >> 4]);
-        text.push_back(digits[value & 0x0FU]);
+    // 只打印前 12 字节，足够看清 01 的文本载荷，又不会淹没后面的消息。
+    std::string to_hex(const std::byte* data, std::size_t size) {
+        static constexpr char digits[] = "0123456789abcdef";
+        const std::size_t     shown    = size < 12 ? size : 12;
+        std::string           text;
+        for (std::size_t index = 0; index < shown; ++index) {
+            const auto value = static_cast<unsigned>(data[index]);
+            text.push_back(digits[value >> 4]);
+            text.push_back(digits[value & 0x0FU]);
+        }
+        if (size > shown) {
+            text += "...";
+        }
+        return text;
     }
-    if (size > shown) {
-        text += "...";
-    }
-    return text;
-}
 
-int fail(const std::string& detail) {
-    std::cerr << detail << '\n';
-    return 1;
-}
+    int fail(const std::string& detail) {
+        std::cerr << detail << '\n';
+        return 1;
+    }
 
 }  // namespace
 

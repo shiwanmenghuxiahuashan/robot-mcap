@@ -12,23 +12,23 @@
 
 namespace robot_mcap::detail {
 
-class Sha256 {
-   public:
-    Sha256();
+    class Sha256 {
+       public:
+        Sha256();
 
-    void        update(const void* data, std::size_t size);
-    std::string finalize();
+        void        update(const void* data, std::size_t size);
+        std::string finalize();
 
-   private:
-    void transform(const std::uint8_t* block);
+       private:
+        void transform(const std::uint8_t* block);
 
-    std::uint32_t state_[8];
-    std::uint64_t bit_length_;
-    std::uint8_t  buffer_[64];
-    std::size_t   buffer_size_;
-};
+        std::uint32_t state_[8];
+        std::uint64_t bit_length_;
+        std::uint8_t  buffer_[64];
+        std::size_t   buffer_size_;
+    };
 
-// 一次性计算整段数据的 SHA-256，返回 64 个小写十六进制字符。
-std::string sha256_hex(std::string_view data);
+    // 一次性计算整段数据的 SHA-256，返回 64 个小写十六进制字符。
+    std::string sha256_hex(std::string_view data);
 
 }  // namespace robot_mcap::detail

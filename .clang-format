@@ -7,6 +7,7 @@ IndentWidth:              4
 TabWidth:                 4
 UseTab:                   Never
 ContinuationIndentWidth:  4
+NamespaceIndentation:     All
 
 # ── Column limit ─────────────────────────────────────────
 ColumnLimit: 100

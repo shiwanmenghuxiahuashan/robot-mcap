@@ -11,101 +11,101 @@
 
 namespace robot_mcap {
 
-std::shared_ptr<void> Context::require_erased(const std::string& service) {
-    // 只允许使用描述符中声明的依赖，防止插件绕过装配检查。未声明就查询是
-    // 编程错误，直接抛异常。
-    const ServiceRequirement* requirement = nullptr;
-    for (const auto& candidate : descriptor_->requires) {
-        if (candidate.service == service) {
-            requirement = &candidate;
-            break;
+    std::shared_ptr<void> Context::require_erased(const std::string& service) {
+        // 只允许使用描述符中声明的依赖，防止插件绕过装配检查。未声明就查询是
+        // 编程错误，直接抛异常。
+        const ServiceRequirement* requirement = nullptr;
+        for (const auto& candidate : descriptor_->requires) {
+            if (candidate.service == service) {
+                requirement = &candidate;
+                break;
+            }
         }
+        if (requirement == nullptr) {
+            throw std::runtime_error("service is not declared as a requirement: " + service);
+        }
+        // require() 是强制访问：即使描述符把依赖标为 optional，缺失或版本不足也
+        // 抛异常。可选能力应当用 find() 探测。
+        const auto lookup = registry_->find(service);
+        if (!lookup) {
+            throw std::runtime_error("missing dependency: " + requirement->name);
+        }
+        if (lookup->version < requirement->min_version) {
+            throw std::runtime_error(
+                "service version mismatch: " + requirement->name +
+                " requires >= " + std::to_string(requirement->min_version) +
+                " but provider offers " + std::to_string(lookup->version)
+            );
+        }
+        return lookup->object;
     }
-    if (requirement == nullptr) {
-        throw std::runtime_error("service is not declared as a requirement: " + service);
-    }
-    // require() 是强制访问：即使描述符把依赖标为 optional，缺失或版本不足也
-    // 抛异常。可选能力应当用 find() 探测。
-    const auto lookup = registry_->find(service);
-    if (!lookup) {
-        throw std::runtime_error("missing dependency: " + requirement->name);
-    }
-    if (lookup->version < requirement->min_version) {
-        throw std::runtime_error(
-            "service version mismatch: " + requirement->name +
-            " requires >= " + std::to_string(requirement->min_version) + " but provider offers " +
-            std::to_string(lookup->version)
-        );
-    }
-    return lookup->object;
-}
 
-// find() 只要求依赖在描述符中声明过；服务不存在时返回 null，由调用方判断这是
-// 否是可接受的能力缺失。
-std::shared_ptr<void> Context::find_erased(const std::string& service) {
-    const ServiceRequirement* requirement = nullptr;
-    for (const auto& candidate : descriptor_->requires) {
-        if (candidate.service == service) {
-            requirement = &candidate;
-            break;
+    // find() 只要求依赖在描述符中声明过；服务不存在时返回 null，由调用方判断这是
+    // 否是可接受的能力缺失。
+    std::shared_ptr<void> Context::find_erased(const std::string& service) {
+        const ServiceRequirement* requirement = nullptr;
+        for (const auto& candidate : descriptor_->requires) {
+            if (candidate.service == service) {
+                requirement = &candidate;
+                break;
+            }
         }
-    }
-    if (requirement == nullptr) {
-        throw std::runtime_error("service is not declared as a requirement: " + service);
-    }
-    const auto lookup = registry_->find(service);
-    if (!lookup) {
-        return nullptr;
-    }
-    if (lookup->version < requirement->min_version) {
-        // 可选依赖版本不满足时视为不可用；强制依赖仍然报错。
-        if (requirement->optional) {
+        if (requirement == nullptr) {
+            throw std::runtime_error("service is not declared as a requirement: " + service);
+        }
+        const auto lookup = registry_->find(service);
+        if (!lookup) {
             return nullptr;
         }
-        throw std::runtime_error(
-            "service version mismatch: " + requirement->name +
-            " requires >= " + std::to_string(requirement->min_version) + " but provider offers " +
-            std::to_string(lookup->version)
-        );
-    }
-    return lookup->object;
-}
-
-RegistrationHandle
-Context::provide_erased(const std::string& service, std::shared_ptr<void> object) {
-    // 只允许提供描述符中声明的服务，未声明即抛异常；对象为空说明装配代码有
-    // 缺陷，同样在注册前拒绝。返回的句柄必须交给插件 Scope 持有。
-    const ServiceProvision* provision = nullptr;
-    for (const auto& candidate : descriptor_->provides) {
-        if (candidate.service == service) {
-            provision = &candidate;
-            break;
+        if (lookup->version < requirement->min_version) {
+            // 可选依赖版本不满足时视为不可用；强制依赖仍然报错。
+            if (requirement->optional) {
+                return nullptr;
+            }
+            throw std::runtime_error(
+                "service version mismatch: " + requirement->name +
+                " requires >= " + std::to_string(requirement->min_version) +
+                " but provider offers " + std::to_string(lookup->version)
+            );
         }
+        return lookup->object;
     }
-    if (provision == nullptr) {
-        throw std::runtime_error("service is not declared as a provision: " + service);
+
+    RegistrationHandle
+    Context::provide_erased(const std::string& service, std::shared_ptr<void> object) {
+        // 只允许提供描述符中声明的服务，未声明即抛异常；对象为空说明装配代码有
+        // 缺陷，同样在注册前拒绝。返回的句柄必须交给插件 Scope 持有。
+        const ServiceProvision* provision = nullptr;
+        for (const auto& candidate : descriptor_->provides) {
+            if (candidate.service == service) {
+                provision = &candidate;
+                break;
+            }
+        }
+        if (provision == nullptr) {
+            throw std::runtime_error("service is not declared as a provision: " + service);
+        }
+        if (!object) {
+            throw std::runtime_error("service object is null: " + provision->name);
+        }
+        std::uint64_t token  = 0;
+        const Status  status = registry_->provide(
+            service,
+            provision->name,
+            provision->version,
+            descriptor_->id,
+            std::move(object),
+            token
+        );
+        if (!status.ok()) {
+            throw std::runtime_error(status.detail);
+        }
+        // 句柄与注册表共享所有权，撤销时按 token 精确删除本次注册。token 由注册表
+        // 递增分配，旧句柄不会误删之后注册到同一 service 键上的新对象。
+        // 句柄一旦丢弃注册立即撤销，apply() 返回后的提供校验会失败，所以必须
+        // 交给 scope.own()。
+        auto registry = registry_;
+        return RegistrationHandle([registry, service, token] { registry->revoke(service, token); });
     }
-    if (!object) {
-        throw std::runtime_error("service object is null: " + provision->name);
-    }
-    std::uint64_t token  = 0;
-    const Status  status = registry_->provide(
-        service,
-        provision->name,
-        provision->version,
-        descriptor_->id,
-        std::move(object),
-        token
-    );
-    if (!status.ok()) {
-        throw std::runtime_error(status.detail);
-    }
-    // 句柄与注册表共享所有权，撤销时按 token 精确删除本次注册。token 由注册表
-    // 递增分配，旧句柄不会误删之后注册到同一 service 键上的新对象。
-    // 句柄一旦丢弃注册立即撤销，apply() 返回后的提供校验会失败，所以必须
-    // 交给 scope.own()。
-    auto registry = registry_;
-    return RegistrationHandle([registry, service, token] { registry->revoke(service, token); });
-}
 
 }  // namespace robot_mcap

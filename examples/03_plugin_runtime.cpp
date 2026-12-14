@@ -20,108 +20,108 @@
 
 namespace {
 
-// 最小数据源插件。apply() 取服务，activate() 注册通道并提交消息。
-// 真实插件会在 activate() 里启动订阅或采集线程，这里同步提交 4 条就够看清顺序。
-class SourcePlugin final : public robot_mcap::IPlugin {
-   public:
-    robot_mcap::PluginDescriptor describe() const override {
-        robot_mcap::PluginDescriptor descriptor;
-        descriptor.id = "source";
-        // 依赖 IRecordingStatus 是排序约束：运行时必须先激活 RecordingFlow，
-        // 核心开始录制后，本插件才会被激活。
-        descriptor.
-            requires
-        = {
-            robot_mcap::require_service<robot_mcap::IMessageSink>("IMessageSink"),
-            robot_mcap::require_service<robot_mcap::IRecordingStatus>("IRecordingStatus"),
-        };
-        return descriptor;
-    }
-
-    void apply(robot_mcap::Context& context, robot_mcap::Scope&) override {
-        // apply 只抓服务。通道注册留到 activate，因为那时核心才保证已经启动。
-        sink_   = context.require<robot_mcap::IMessageSink>();
-        status_ = context.require<robot_mcap::IRecordingStatus>();
-        std::cout << "source apply: services bound\n";
-    }
-
-    robot_mcap::Status activate() override {
-        if (!status_->recording()) {
-            return {"source_activate", {}, "recording flow did not start"};
-        }
-        robot_mcap::ChannelSpec channel_spec;
-        channel_spec.topic            = "/example/telemetry";
-        channel_spec.message_encoding = "json";
-        // LogTimeOnly 要求每条消息都不带 publish time，由写入器回填 log_time。
-        channel_spec.publish_time_policy    = robot_mcap::PublishTimePolicy::LogTimeOnly;
-        const robot_mcap::Status registered = sink_->register_channel(channel_spec, channel_);
-        if (!registered.ok()) {
-            return registered;
-        }
-        for (std::uint32_t index = 0; index < 4; ++index) {
-            const std::string             payload = R"({"value":)" + std::to_string(index) + "}";
-            const robot_mcap::MessageView view{
-                1'000'000'000 + index * 1'000'000ULL,
-                std::nullopt,
-                reinterpret_cast<const std::byte*>(payload.data()),
-                payload.size(),
-                index,
-                std::nullopt
+    // 最小数据源插件。apply() 取服务，activate() 注册通道并提交消息。
+    // 真实插件会在 activate() 里启动订阅或采集线程，这里同步提交 4 条就够看清顺序。
+    class SourcePlugin final : public robot_mcap::IPlugin {
+       public:
+        robot_mcap::PluginDescriptor describe() const override {
+            robot_mcap::PluginDescriptor descriptor;
+            descriptor.id = "source";
+            // 依赖 IRecordingStatus 是排序约束：运行时必须先激活 RecordingFlow，
+            // 核心开始录制后，本插件才会被激活。
+            descriptor.
+                requires
+            = {
+                robot_mcap::require_service<robot_mcap::IMessageSink>("IMessageSink"),
+                robot_mcap::require_service<robot_mcap::IRecordingStatus>("IRecordingStatus"),
             };
-            const robot_mcap::SubmitResult submitted = sink_->submit_copy(channel_, view);
-            if (!submitted.ok()) {
-                return submitted.status;
+            return descriptor;
+        }
+
+        void apply(robot_mcap::Context& context, robot_mcap::Scope&) override {
+            // apply 只抓服务。通道注册留到 activate，因为那时核心才保证已经启动。
+            sink_   = context.require<robot_mcap::IMessageSink>();
+            status_ = context.require<robot_mcap::IRecordingStatus>();
+            std::cout << "source apply: services bound\n";
+        }
+
+        robot_mcap::Status activate() override {
+            if (!status_->recording()) {
+                return {"source_activate", {}, "recording flow did not start"};
+            }
+            robot_mcap::ChannelSpec channel_spec;
+            channel_spec.topic            = "/example/telemetry";
+            channel_spec.message_encoding = "json";
+            // LogTimeOnly 要求每条消息都不带 publish time，由写入器回填 log_time。
+            channel_spec.publish_time_policy    = robot_mcap::PublishTimePolicy::LogTimeOnly;
+            const robot_mcap::Status registered = sink_->register_channel(channel_spec, channel_);
+            if (!registered.ok()) {
+                return registered;
+            }
+            for (std::uint32_t index = 0; index < 4; ++index) {
+                const std::string payload = R"({"value":)" + std::to_string(index) + "}";
+                const robot_mcap::MessageView view{
+                    1'000'000'000 + index * 1'000'000ULL,
+                    std::nullopt,
+                    reinterpret_cast<const std::byte*>(payload.data()),
+                    payload.size(),
+                    index,
+                    std::nullopt
+                };
+                const robot_mcap::SubmitResult submitted = sink_->submit_copy(channel_, view);
+                if (!submitted.ok()) {
+                    return submitted.status;
+                }
+            }
+            std::cout << "source activate: channel " << channel_ << ", submitted 4 messages\n";
+            return {};
+        }
+
+       private:
+        std::shared_ptr<robot_mcap::IMessageSink>     sink_;
+        std::shared_ptr<robot_mcap::IRecordingStatus> status_;
+        robot_mcap::ChannelId                         channel_ = 0;
+    };
+
+    void check(const robot_mcap::Status& status) {
+        if (!status.ok()) {
+            throw std::runtime_error(
+                status.operation + " " + status.path.string() + ": " + status.detail
+            );
+        }
+    }
+
+    void check_stop(const robot_mcap::RuntimeStopResult& stopped) {
+        if (stopped.ok()) {
+            return;
+        }
+        std::string detail = stopped.error.operation + ": " + stopped.error.detail;
+        for (const robot_mcap::Status& error : stopped.cleanup_errors) {
+            detail += "; " + error.operation + ": " + error.detail;
+        }
+        throw std::runtime_error("runtime stop failed: " + detail);
+    }
+
+    // 示例不做 JSON 解析，按行挑出清单字段。生产读取器应使用 JSON 库并按
+    // docs/contracts/session-v1.md 校验。
+    void print_manifest_fields(const std::filesystem::path& manifest_path) {
+        std::ifstream manifest(manifest_path);
+        if (!manifest) {
+            throw std::runtime_error("cannot open " + manifest_path.string());
+        }
+        std::cout << "manifest fields:\n";
+        std::string line;
+        while (std::getline(manifest, line)) {
+            // 顶层字段缩进两格。再挑出统计和通道里的关键行，避免打印整份清单。
+            const bool top_level = line.rfind("  \"", 0) == 0 && line.rfind("    \"", 0) != 0;
+            if (top_level || line.find("\"topic\"") != std::string::npos ||
+                line.find("\"accepted\"") != std::string::npos ||
+                line.find("\"rejected\"") != std::string::npos ||
+                line.find("\"finalized_messages\"") != std::string::npos) {
+                std::cout << "  " << line << '\n';
             }
         }
-        std::cout << "source activate: channel " << channel_ << ", submitted 4 messages\n";
-        return {};
     }
-
-   private:
-    std::shared_ptr<robot_mcap::IMessageSink>     sink_;
-    std::shared_ptr<robot_mcap::IRecordingStatus> status_;
-    robot_mcap::ChannelId                         channel_ = 0;
-};
-
-void check(const robot_mcap::Status& status) {
-    if (!status.ok()) {
-        throw std::runtime_error(
-            status.operation + " " + status.path.string() + ": " + status.detail
-        );
-    }
-}
-
-void check_stop(const robot_mcap::RuntimeStopResult& stopped) {
-    if (stopped.ok()) {
-        return;
-    }
-    std::string detail = stopped.error.operation + ": " + stopped.error.detail;
-    for (const robot_mcap::Status& error : stopped.cleanup_errors) {
-        detail += "; " + error.operation + ": " + error.detail;
-    }
-    throw std::runtime_error("runtime stop failed: " + detail);
-}
-
-// 示例不做 JSON 解析，按行挑出清单字段。生产读取器应使用 JSON 库并按
-// docs/contracts/session-v1.md 校验。
-void print_manifest_fields(const std::filesystem::path& manifest_path) {
-    std::ifstream manifest(manifest_path);
-    if (!manifest) {
-        throw std::runtime_error("cannot open " + manifest_path.string());
-    }
-    std::cout << "manifest fields:\n";
-    std::string line;
-    while (std::getline(manifest, line)) {
-        // 顶层字段缩进两格。再挑出统计和通道里的关键行，避免打印整份清单。
-        const bool top_level = line.rfind("  \"", 0) == 0 && line.rfind("    \"", 0) != 0;
-        if (top_level || line.find("\"topic\"") != std::string::npos ||
-            line.find("\"accepted\"") != std::string::npos ||
-            line.find("\"rejected\"") != std::string::npos ||
-            line.find("\"finalized_messages\"") != std::string::npos) {
-            std::cout << "  " << line << '\n';
-        }
-    }
-}
 
 }  // namespace
 

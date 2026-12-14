@@ -7,8 +7,8 @@
 
 namespace robot_mcap::detail {
 
-// 合法 UTF-8 返回 true：拒绝截断序列、过长编码、代理区码点和 U+10FFFF 以上的值。
-// 空串合法。纯函数，可在任意线程并发调用。
-bool valid_utf8(std::string_view value);
+    // 合法 UTF-8 返回 true：拒绝截断序列、过长编码、代理区码点和 U+10FFFF 以上的值。
+    // 空串合法。纯函数，可在任意线程并发调用。
+    bool valid_utf8(std::string_view value);
 
 }  // namespace robot_mcap::detail

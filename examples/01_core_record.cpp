@@ -14,56 +14,56 @@
 
 namespace {
 
-const char* name_of(robot_mcap::FileState state) {
-    switch (state) {
-        case robot_mcap::FileState::Unknown:
-            return "unknown";
-        case robot_mcap::FileState::Partial:
-            return "partial";
-        case robot_mcap::FileState::Finalized:
-            return "finalized";
+    const char* name_of(robot_mcap::FileState state) {
+        switch (state) {
+            case robot_mcap::FileState::Unknown:
+                return "unknown";
+            case robot_mcap::FileState::Partial:
+                return "partial";
+            case robot_mcap::FileState::Finalized:
+                return "finalized";
+        }
+        return "?";
     }
-    return "?";
-}
 
-const char* name_of(robot_mcap::DurabilityState state) {
-    switch (state) {
-        case robot_mcap::DurabilityState::NotRequested:
-            return "not_requested";
-        case robot_mcap::DurabilityState::Confirmed:
-            return "confirmed";
-        case robot_mcap::DurabilityState::Failed:
-            return "failed";
+    const char* name_of(robot_mcap::DurabilityState state) {
+        switch (state) {
+            case robot_mcap::DurabilityState::NotRequested:
+                return "not_requested";
+            case robot_mcap::DurabilityState::Confirmed:
+                return "confirmed";
+            case robot_mcap::DurabilityState::Failed:
+                return "failed";
+        }
+        return "?";
     }
-    return "?";
-}
 
-const char* name_of(robot_mcap::StopReason reason) {
-    switch (reason) {
-        case robot_mcap::StopReason::Requested:
-            return "requested";
-        case robot_mcap::StopReason::WriterFailure:
-            return "writer_failure";
-        case robot_mcap::StopReason::TimingFailure:
-            return "timing_failure";
-        case robot_mcap::StopReason::PublishFailure:
-            return "publish_failure";
-        case robot_mcap::StopReason::StartFailure:
-            return "start_failure";
-        case robot_mcap::StopReason::NotStarted:
-            return "not_started";
+    const char* name_of(robot_mcap::StopReason reason) {
+        switch (reason) {
+            case robot_mcap::StopReason::Requested:
+                return "requested";
+            case robot_mcap::StopReason::WriterFailure:
+                return "writer_failure";
+            case robot_mcap::StopReason::TimingFailure:
+                return "timing_failure";
+            case robot_mcap::StopReason::PublishFailure:
+                return "publish_failure";
+            case robot_mcap::StopReason::StartFailure:
+                return "start_failure";
+            case robot_mcap::StopReason::NotStarted:
+                return "not_started";
+        }
+        return "?";
     }
-    return "?";
-}
 
-int print_error(const robot_mcap::Status& status) {
-    std::cerr << status.operation;
-    if (!status.path.empty()) {
-        std::cerr << " " << status.path.string();
+    int print_error(const robot_mcap::Status& status) {
+        std::cerr << status.operation;
+        if (!status.path.empty()) {
+            std::cerr << " " << status.path.string();
+        }
+        std::cerr << ": " << status.detail << '\n';
+        return 1;
     }
-    std::cerr << ": " << status.detail << '\n';
-    return 1;
-}
 
 }  // namespace
 
