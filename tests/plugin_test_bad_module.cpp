@@ -16,12 +16,12 @@ __declspec(dllexport)
 __attribute__((visibility("default")))
 #endif
 const robot_mcap::RobotMcapPluginModuleV1* robot_mcap_plugin_module_v1() {
-  static const robot_mcap::RobotMcapPluginModuleV1 module{
-      999,
-      "bad.abi",
-      []() -> robot_mcap::IPlugin* { return nullptr; },
-      [](robot_mcap::IPlugin*) {},
-  };
-  return &module;
+    static const robot_mcap::RobotMcapPluginModuleV1 module{
+        999,
+        "bad.abi",
+        []() -> robot_mcap::IPlugin* { return nullptr; },
+        [](robot_mcap::IPlugin*) {},
+    };
+    return &module;
 }
 }

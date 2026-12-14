@@ -1,0 +1,70 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+
+# ── Indentation ──────────────────────────────────────────
+IndentWidth:              4
+TabWidth:                 4
+UseTab:                   Never
+ContinuationIndentWidth:  4
+
+# ── Column limit ─────────────────────────────────────────
+ColumnLimit: 100
+
+# ── Bracket / Parenthesis style ──────────────────────────
+# "BlockIndent": 首参数换行，右括号独立成行 (requires clang-format 14+)
+AlignAfterOpenBracket: BlockIndent
+
+# ── Parameter packing ────────────────────────────────────
+# 禁止将多个参数打包到同一行
+BinPackParameters: false
+BinPackArguments:  false
+
+# 声明时不允许所有参数留在同一行
+AllowAllParametersOfDeclarationOnNextLine: false
+AllowAllArgumentsOnNextLine:              false
+
+# ── Align default-value '=' signs (requires clang-format 12+) ──
+# 连续声明中对齐 '=' — 实现图片里默认值等号对齐效果
+AlignConsecutiveDeclarations:
+  Enabled:           true
+  AcrossEmptyLines:  false
+  AcrossComments:    false
+
+AlignConsecutiveAssignments:
+  Enabled:           true
+  AcrossEmptyLines:  false
+  AcrossComments:    false
+  AlignCompound:     false
+  PadOperators:      true
+
+# ── Braces ───────────────────────────────────────────────
+BreakBeforeBraces:           Attach
+BraceWrapping:
+  AfterFunction:             false
+  AfterControlStatement:     Never
+
+# ── Spacing ──────────────────────────────────────────────
+SpaceBeforeParens:           ControlStatements
+SpaceAfterCStyleCast:        false
+SpaceBeforeAssignmentOperators: true
+SpacesInAngles:              Never
+SpacesInParentheses:         false
+SpacesInSquareBrackets:      false
+
+# ── References & Pointers ────────────────────────────────
+# 与图片一致: "const std::string& name"
+ReferenceAlignment:  Left
+PointerAlignment:    Left
+DerivePointerAlignment: false
+
+# ── Includes ─────────────────────────────────────────────
+SortIncludes:        CaseSensitive
+IncludeBlocks:       Regroup
+
+# ── Other ────────────────────────────────────────────────
+Cpp11BracedListStyle:        true
+BreakConstructorInitializers: BeforeColon
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false

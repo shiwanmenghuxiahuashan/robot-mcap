@@ -1,8 +1,8 @@
 #pragma once
 
-#include "robot_mcap/types.hpp"
-
 #include <string_view>
+
+#include "robot_mcap/types.hpp"
 
 namespace robot_mcap::detail {
 
@@ -31,7 +31,6 @@ bool valid_source_clock(const SourceClock& clock);
 // 逐消息旁路行规则：携带原始源时钟的消息必须写行（载荷里没有该原始值）；
 // PerMessage 通道本条回填 log_time 时也必须写行，用 publish_time_fallback
 // 标记回退。行内的物理 message_ordinal 由写线程分配，见 process()。
-bool requires_timing_row(PublishTimePolicy policy, bool has_publish_time,
-                         bool has_source_clock);
+bool requires_timing_row(PublishTimePolicy policy, bool has_publish_time, bool has_source_clock);
 
 }  // namespace robot_mcap::detail

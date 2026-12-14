@@ -14,6 +14,8 @@ namespace robot_mcap::detail {
 // 同一版本号写进每个 MCAP Header 的 library 字段（带 mcap-cpp/ 前缀），
 // 因此配置快照和文件自身 Header 不会不一致。
 // 返回值指向静态存储，生命周期覆盖整个进程。
-std::string_view mcap_writer_version() { return mcap::LibraryVersion; }
+std::string_view mcap_writer_version() {
+    return mcap::LibraryVersion;
+}
 
 }  // namespace robot_mcap::detail
