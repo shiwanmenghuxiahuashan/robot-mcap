@@ -122,7 +122,8 @@ int main(int argc, char** argv) {
 
   // submit_copy：view 只在这次调用期间有效，Recorder 在返回前复制载荷。
   for (std::uint32_t index = 0; index < 3; ++index) {
-    const std::string payload = "copy-" + std::to_string(index);
+    // 载荷必须是上面 schema 声明的 JSON，Foxglove 才能解析成字段。
+    const std::string payload = "{\"value\":" + std::to_string(index) + "}";
     const std::uint64_t log_time = 1'000'000'000 + index * 1'000'000ULL;
     const robot_mcap::MessageView view{
         log_time,
@@ -140,7 +141,7 @@ int main(int argc, char** argv) {
 
   // submit_owned：成功时 data 的所有权转移给录制器，失败时调用方的 buffer 不变。
   for (std::uint32_t index = 3; index < 5; ++index) {
-    const std::string payload = "owned-" + std::to_string(index);
+    const std::string payload = "{\"value\":" + std::to_string(index) + "}";
     const std::uint64_t log_time = 1'000'000'000 + index * 1'000'000ULL;
     robot_mcap::OwnedMessage message;
     message.log_time_ns = log_time;
