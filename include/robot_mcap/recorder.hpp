@@ -141,6 +141,7 @@ namespace robot_mcap {
         Status error;
 
         /// @brief 是否没有错误。
+        /// @return error.ok() 为 true。
         /// @note 只表示没有错误；Sync 模式还要单独确认
         ///       durability_state == DurabilityState::Confirmed。
         bool ok() const noexcept {
@@ -205,15 +206,17 @@ namespace robot_mcap {
         ///       start() 失败后返回缓存的 StartFailure。
         /// @warning 析构会执行 stop 并 join 写线程，可能阻塞到最长一次写入、载荷复制
         ///          或同步完成。
+        /// @return 最终停止结果的共享 future。
         std::shared_future<StopResult> stop_async();
 
         /// @brief 等待并返回停止结果。
         /// @details 与 stop_async() 返回同一个结果。
+        /// @return 最终停止结果。
         StopResult stop();
 
        private:
         struct Impl;
-        std::unique_ptr<Impl> impl_;
+        std::unique_ptr<Impl> impl_;  ///< 实现体。
     };
 
 }  // namespace robot_mcap

@@ -1,6 +1,7 @@
-// 第 1 层：不走插件运行时，直接用 Recorder 写一个会话。
-// 目的是看清核心 API 只有五个动作：start、register_channel、submit_copy 或
-// submit_owned、stop。02_read_session 会读回这里写出的数据。
+/// @file
+/// @brief 第 1 层：不走插件运行时，直接用 Recorder 写一个会话。
+/// @details 目的是看清核心 API 只有五个动作：start、register_channel、submit_copy 或
+///          submit_owned、stop。02_read_session 会读回这里写出的数据。
 
 #include <cstddef>
 #include <cstdint>
@@ -67,21 +68,24 @@ namespace {
 
 }  // namespace
 
+/// @brief 程序入口。
+/// @param argc 参数个数。
+/// @param argv 参数数组。
+/// @return 进程退出码。
 int main(int argc, char** argv) {
     namespace fs        = std::filesystem;
     const fs::path root = argc > 1 ? fs::path(argv[1]) : fs::path(".");
 
     const fs::path parent = root / "01-core";
 
-    // start()
-    // 独占创建会话目录，同名的旧目录会让它失败。示例直接删掉上一次的结果，
-    // 这样重复运行不需要手动清理。
+    /// @note 独占创建会话目录，同名的旧目录会让它失败。示例直接删掉上一次的结果，这样重复
+    ///       运行不需要手动清理。
 
     std::error_code ignored;
 
     fs::remove_all(parent / "session", ignored);
 
-    // 示例自己打印失败原因，不用会抛异常的 create_directories 重载。
+    /// @note 示例自己打印失败原因，不用会抛异常的 create_directories 重载。
     std::error_code create_error;
 
     fs::create_directories(parent, create_error);
@@ -94,7 +98,7 @@ int main(int argc, char** argv) {
     robot_mcap::RecorderOptions options;
     options.parent_directory = parent;
     options.session_id       = "session";
-    // 队列预算远大于 5 条小消息，这里不会触发 QueueFull。
+    /// @note 队列预算远大于 5 条小消息，这里不会触发 QueueFull。
     options.queue_byte_limit = 1ULL * 1024 * 1024;
 
     robot_mcap::Recorder recorder(options);
@@ -102,8 +106,8 @@ int main(int argc, char** argv) {
         return print_error(started);
     }
 
-    // 通道描述是落盘契约的一部分。PerMessage 允许每条消息携带真实 publish time，
-    // 也允许缺省后回填；这里每条都提供，02 读回时可以直接看到。
+    /// @note 通道描述是落盘契约的一部分。PerMessage 允许每条消息携带真实 publish time，也
+    ///       允许缺省后回填；这里每条都提供，02 读回时可以直接看到。
     robot_mcap::ChannelSpec channel_spec;
     channel_spec.topic            = "/demo/telemetry";
     channel_spec.message_encoding = "json";
@@ -121,9 +125,9 @@ int main(int argc, char** argv) {
     }
     std::cout << "registered channel " << channel << ": " << channel_spec.topic << '\n';
 
-    // submit_copy：view 只在这次调用期间有效，Recorder 在返回前复制载荷。
+    /// @note submit_copy：view 只在这次调用期间有效，Recorder 在返回前复制载荷。
     for (std::uint32_t index = 0; index < 3; ++index) {
-        // 载荷必须是上面 schema 声明的 JSON，Foxglove 才能解析成字段。
+        /// @note 载荷必须是上面 schema 声明的 JSON，Foxglove 才能解析成字段。
         const std::string             payload  = "{\"value\":" + std::to_string(index) + "}";
         const std::uint64_t           log_time = 1'000'000'000 + index * 1'000'000ULL;
         const robot_mcap::MessageView view{
@@ -141,8 +145,7 @@ int main(int argc, char** argv) {
         std::cout << "submit_copy sequence=" << index << " bytes=" << payload.size() << '\n';
     }
 
-    // submit_owned：成功时 data 的所有权转移给录制器，失败时调用方的 buffer
-    // 不变。
+    /// @note submit_owned：成功时 data 的所有权转移给录制器，失败时调用方的 buffer 不变。
     for (std::uint32_t index = 3; index < 5; ++index) {
         const std::string        payload  = "{\"value\":" + std::to_string(index) + "}";
         const std::uint64_t      log_time = 1'000'000'000 + index * 1'000'000ULL;
@@ -162,7 +165,7 @@ int main(int argc, char** argv) {
         std::cout << "submit_owned sequence=" << index << " bytes=" << payload.size() << '\n';
     }
 
-    // stop() 停止接收、排空队列、完成 MCAP 并发布清单，然后返回最终状态。
+    /// @note stop() 停止接收、排空队列、完成 MCAP 并发布清单，然后返回最终状态。
     const robot_mcap::StopResult stopped = recorder.stop();
     std::cout << "stop: file_state=" << name_of(stopped.file_state)
               << " durability=" << name_of(stopped.durability_state)

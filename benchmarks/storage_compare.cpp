@@ -66,8 +66,8 @@ int main(int argc, char** argv) {
         );
         require(fs::create_directory(dir), "output directory must be new");
         const auto messages = total_bytes / payload;
-        // A fixed 16 MiB pre-generated pool is shared by both paths. No payload
-        // allocation or generation occurs inside the measured write loop.
+        /// @note A fixed 16 MiB pre-generated pool is shared by both paths. No payload
+        ///       allocation or generation occurs inside the measured write loop.
         const std::size_t pool_count = std::max<std::size_t>(1, 16 * 1024 * 1024 / payload);
         std::vector<std::vector<std::byte>> pool(pool_count, std::vector<std::byte>(payload));
         std::uint32_t                       random = 42;
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
         const auto write_start = Clock::now();
         for (std::uint64_t i = 0; i < messages; ++i) {
             const auto slot = i % pool_count;
-            // The timestamp is also the unique sequence oracle used during readback.
+            /// @note The timestamp is also the unique sequence oracle used during readback.
             if (side == "ours") {
                 check(writer.write(
                     channel,
@@ -153,8 +153,8 @@ int main(int argc, char** argv) {
         ::getrusage(RUSAGE_SELF, &after);
         const double seconds    = std::chrono::duration<double>(end - start).count();
         const auto   file_bytes = fs::file_size(output);
-        // Validation is outside both elapsed time and CPU accounting. Check every
-        // payload byte, order, timestamps, count, schema and channel metadata.
+        /// @note Validation is outside both elapsed time and CPU accounting. Check every
+        ///       payload byte, order, timestamps, count, schema and channel metadata.
         mcap::McapReader reader;
         require(reader.open(output.string()).ok(), "reader open failed");
         require(reader.header().has_value(), "missing MCAP header");
@@ -239,7 +239,7 @@ int main(int argc, char** argv) {
                   << cpu_seconds(after) - cpu_seconds(before) << ',' << after.ru_maxrss << ','
                   << file_bytes << ",true," << durability << ','
                   << (no_crc_ablation ? "false" : "true") << ',' << library << '\n';
-        // Only remove the file created by this invocation, after full validation.
+        /// @note Only remove the file created by this invocation, after full validation.
         require(fs::remove(output), "cannot remove verified benchmark data");
         return 0;
     } catch (const std::exception& e) {
