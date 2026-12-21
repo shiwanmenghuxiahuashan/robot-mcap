@@ -1,8 +1,9 @@
 /// @file
-/// @brief session_artifacts.hpp 的实现。文件系统副作用全部集中在这里，顺序是契约的一部分：
-/// @details 创建：建父目录 → 独占建会话目录 →（Sync）sync 父目录 → 写 config 临时文件 → rename；
-///          收尾：finish MCAP → rename 数据卷 → 关闭旁路 → rename 旁路 → 写 manifest 临时文件 →
-///          （Sync）sync 数据卷/旁路/config/临时清单 → rename manifest → sync 目录。
+/// @brief session_artifacts.hpp 的实现。文件系统副作用全部集中在这里，顺序是契约的一部分。
+/// @details 创建：建父目录 → 独占建会话目录 →（Sync）sync 父目录 → 写 config 临时文件 →
+///          rename；收尾：finish MCAP → rename 数据卷 → 关闭旁路 →（数据卷成功时）rename
+///          旁路 → 写 manifest 临时文件 →（Sync）sync 数据卷/旁路/config/临时清单 →
+///          rename manifest →（Sync）sync 会话目录和父目录。
 ///          所有 rename 目标都在本对象独占创建的会话目录内，旧会话保护来自
 ///          create_directory_exclusive，而不是 rename 的覆盖语义（POSIX rename 会静默替换目标）。
 
@@ -239,7 +240,7 @@ namespace robot_mcap::detail {
         };
 
         /// @note 顺序是契约的一部分，test_sync_targets 锁定：数据卷 → 旁路（如有）→ 配置 →
-        ///       临时清单。先让清单引用的所有内容落盘，再发布清单。
+        ///       临时清单，且只在 Sync 模式执行。先让清单引用的所有内容落盘，再发布清单。
         if (input.durability_mode == DurabilityMode::Sync) {
             first_error(sync_file_checked(input.data.path));
             if (input.timing.present) {
@@ -264,8 +265,8 @@ namespace robot_mcap::detail {
             return result;
         }
 
-        /// @note 发布后才 sync 会话目录和父目录。因此“文件存在”不能证明 Sync 已确认，
-        ///       调用方必须以 stop 结果的 durability_state 为准（契约第 4 节）。
+        /// @note 发布后才 sync 会话目录和父目录（仅 Sync 模式）。因此“文件存在”不能证明
+        ///       Sync 已确认，调用方必须以 stop 结果的 durability_state 为准（契约第 4 节）。
         if (input.durability_mode == DurabilityMode::Sync) {
             first_error(sync_directory_checked(directory_));
             first_error(sync_directory_checked(parent_directory_));
@@ -274,7 +275,7 @@ namespace robot_mcap::detail {
     }
 
     /// @brief noexcept 边界：publish_manifest 必须是 noexcept，所有异常在这里折成 Status。
-    ///       operation 和 path 会原样进入 StopResult.error，测试按这两项断言失败来源。
+    /// @details operation 和 path 保持原样；测试按这两项断言失败来源。
     Status SessionArtifacts::sync_file_checked(const std::filesystem::path& path) noexcept {
         try {
             file_system_->sync_file(path);

@@ -2,9 +2,10 @@
 
 /// @file
 /// @brief 录制流程编排：预检、核心启停和插件形态。
-/// @details 这里是 recorder 与 plugin_runtime 唯一相遇的公共边界，数据源插件只看到
-///          IMessageSink 和 IRecordingStatus，拿不到核心的启动/停止控制。实现位于
-///          src/recording_flow/。装配顺序见 docs/architecture/module-layout.md 的插件装配链。
+/// @details 这里是 recorder 与 plugin_runtime 唯一相遇的公共边界，数据源插件通过
+///          IMessageSink、IRecordingStatus 和 IPrecheckRegistry 交互，正常装配下拿不到核心的
+///          启动/停止控制。实现位于 src/recording_flow/。装配顺序见
+///          docs/architecture/module-layout.md 的插件装配链。
 
 #include <cstdint>
 #include <filesystem>
@@ -19,10 +20,10 @@
 namespace robot_mcap {
 
     /// @brief 核心会话启动前提供给预检的输入。
-    /// @details output_directory 必须与 attach_sink() 收到的 IRecordingSink::output_directory()
-    ///          一致；required_free_bytes 为 0 表示不检查空间。
+    /// @details output_directory 是会话目录的父目录，必须与 attach_sink() 收到的
+    ///          IRecordingSink::output_directory() 一致；required_free_bytes 为 0 表示不检查空间。
     struct StartContext {
-        std::filesystem::path output_directory;         ///< 会话要写入的输出目录。
+        std::filesystem::path output_directory;         ///< 会话目录的父目录。
         std::uint64_t         required_free_bytes = 0;  ///< 要求的最小剩余空间；0 表示不检查。
     };
 
@@ -61,6 +62,8 @@ namespace robot_mcap {
         /// @param name 检查名，用于诊断和去重。
         /// @param precheck 检查对象。
         /// @return 撤销句柄。
+        /// @throws std::invalid_argument name 为空或 precheck 为空。
+        /// @throws std::runtime_error 注册表已关闭或 name 重复。
         virtual RegistrationHandle add(std::string name, std::shared_ptr<IPrecheck> precheck) = 0;
         /// @brief 按注册顺序运行全部检查并关闭注册表。
         /// @param context 启动上下文。
@@ -98,6 +101,7 @@ namespace robot_mcap {
     class IRecordingSink : public IMessageSink {
        public:
         /// @brief 启动核心。
+        /// @note 失败时实现应自行清理本次启动；flow 不会在启动失败后调用 stop()。
         /// @return 成功时为空 Status。
         virtual Status start() = 0;
         /// @brief 停止核心。
@@ -116,9 +120,10 @@ namespace robot_mcap {
        public:
         /// @brief 用共享的 Recorder 构造 sink。
         /// @param recorder 共享的录制器。
+        /// @throws std::invalid_argument recorder 为空。
         explicit CoreRecordingSink(std::shared_ptr<Recorder> recorder);
 
-        /// @brief 启动核心。参数与返回值见 IRecordingSink::start()。
+        /// @brief 启动核心。语义见 IRecordingSink::start()。
         /// @return 成功时为空 Status。
         Status start() override;
         /// @brief 注册通道。参数与返回值见 IMessageSink::register_channel()。
@@ -136,10 +141,10 @@ namespace robot_mcap {
         /// @param message 右值消息。
         /// @return 提交结果。
         SubmitResult submit_owned(ChannelId channel, OwnedMessage&& message) override;
-        /// @brief 停止核心。参数与返回值见 IRecordingSink::stop()。
+        /// @brief 停止核心。语义见 IRecordingSink::stop()。
         /// @return 停止结果。
         StopResult stop() override;
-        /// @brief 返回核心父目录。参数与返回值见 IRecordingSink::output_directory()。
+        /// @brief 返回核心父目录。语义见 IRecordingSink::output_directory()。
         /// @return 父目录路径。
         std::filesystem::path output_directory() const override;
 
@@ -164,13 +169,16 @@ namespace robot_mcap {
     /// @brief 录制流程的结果快照。
     struct RecordingFlowResult {
         FlowStartState start = FlowStartState::NotStarted;  ///< 流程启动状态。
-        /// @brief start() 失败时设置，独立于核心的 StopResult。
+        /// @brief 启动失败（缺 sink、预检失败、核心启动失败或启动期间被要求停止）时设置，
+        ///        独立于核心的 StopResult；重复调用或 stop() 之后调用直接返回错误，不写入这里。
         Status start_error;
         /// @brief 实际运行过的全部预检，含失败项。
         std::vector<PrecheckResult> prechecks;
-        /// @brief 仅当核心启动过且 stop() 执行过才有值；预检或核心启动失败时为空。
+        /// @brief 仅当核心启动过且停止流程执行过才有值。预检失败或核心 start() 失败时为空；
+        ///        启动期间被 stop() 且核心已启动时，start() 收尾后会写入该值（此时 start 仍为
+        ///        Failed）。
         std::optional<StopResult> stop;
-        /// @brief v1 不请求后校验；后续任务会增加流水线状态。
+        /// @brief v1 不请求后校验；后续版本会增加流水线状态。
         PostCheckState post_check = PostCheckState::NotRequested;
     };
 
@@ -203,34 +211,41 @@ namespace robot_mcap {
         RecordingFlow& operator=(const RecordingFlow&) = delete;
 
         /// @brief 在 start() 之前绑定唯一的 sink。
-        /// @details 已绑定、已启动或已停止都返回错误。sink->output_directory() 与
-        ///          StartContext.output_directory 不一致时拒绝绑定（两者按绝对路径和
-        ///          lexically_normal 比较）。
+        /// @details sink 为空、已绑定、流程已开始启动（含失败）或已停止都返回错误。
+        ///          sink->output_directory() 与 StartContext.output_directory 不一致时拒绝绑定
+        ///          （两者按绝对路径和 lexically_normal 比较）。
         /// @param sink 唯一的录制 sink。
-        /// @return 成功时为空 Status。
+        /// @return 成功时为空 Status；sink 为空、已绑定、流程已开始启动或已停止、目录不一致
+        ///         或路径解析失败时返回错误。
         Status attach_sink(std::shared_ptr<IRecordingSink> sink);
         /// @brief 返回预检注册表。
-        /// @details 与插件通过 IPrecheckRegistry 服务看到的是同一实例；它在 start() 运行预检时
-        ///          关闭，在 stop() 时清空。
+        /// @details 与插件通过 IPrecheckRegistry 服务看到的是同一实例；它在运行预检时或
+        ///          stop() 时关闭，并在 stop() 时清空条目。
         /// @return 预检注册表。
         std::shared_ptr<IPrecheckRegistry> precheck_registry() const;
 
         /// @brief 依次运行全部预检，再启动核心。
         /// @details 预检或核心启动失败时流程保持 Failed，之后 stop() 不会调用核心的 stop()。
-        ///          同一实例只允许启动一次。若启动过程中被 stop()，核心会被立即停止并报告失败。
+        ///          同一实例只允许启动一次；重复调用或 stop() 之后调用都返回错误。
+        ///          若启动过程中被 stop() 且核心已启动成功，start() 会停止核心并报告失败。
         /// @return 成功时为空 Status。
         Status start();
-        /// @brief 停止核心并返回缓存结果；可重复调用，后续调用返回同一结果。
+        /// @brief 停止核心并返回结果快照；可重复调用，后续调用返回缓存结果。
         /// @details 在 PluginRuntime 中必须由运行时的 finalize 阶段调用，确保数据源已经 stop 并
-        ///          wait；只有不使用运行时的纯核心用法才由宿主直接调用。stop() 会释放 sink 和
-        ///          插件注册的预检，避免它们的生命周期超过运行时。
+        ///          wait；只有不使用运行时的纯核心用法才由宿主直接调用。stop() 会释放 sink 引用
+        ///          并清空预检注册表，避免它们的生命周期超过运行时。在 start() 之前调用不会启动
+        ///          核心，但会阻止之后的 start()；在 start() 进行中调用时 stop() 不直接停核心，
+        ///          由 start() 在核心启动成功后收尾；与并发 start() 交错时，start() 收尾可能
+        ///          重写结果快照。
         /// @return 流程结果。
         RecordingFlowResult stop();
 
         /// @brief 核心已启动且尚未开始停止时为 true。
         /// @return 是否正在录制。
         bool recording() const override;
-        /// @brief 返回结果快照，可在 start/stop 进行中读取。
+        /// @brief 返回结果快照。
+        /// @details start() 运行预检期间可读取；stop() 持有互斥量停止核心，期间调用会等待
+        ///          停止完成；与并发 start() 交错时，start() 收尾后可见更新后的值。
         /// @return 结果副本。
         RecordingFlowResult result() const override;
         /// @brief 只表示 start() 曾经成功；stop() 之后仍为 true。
@@ -244,24 +259,24 @@ namespace robot_mcap {
     };
 
     /// @brief 内置插件，把宿主持有的 RecordingFlow 接入运行时。
-    /// @details 插件 id 固定为 "recording_flow"；要求 IRecordingSink，提供 IPrecheckRegistry 和
-    ///          IRecordingStatus，并把 sink 的 IMessageSink 形态转给数据源。apply() 阶段把 flow
-    ///          绑定到 sink，activate() 启动流程，finalize 阶段停止流程；停止失败会抛异常，进入
-    ///          运行时的清理错误列表。
+    /// @details 插件 id 固定为 "recording_flow"；要求 IRecordingSink，提供 IMessageSink、
+    ///          IPrecheckRegistry 和 IRecordingStatus，并把 sink 的 IMessageSink 形态转给数据源。
+    ///          apply() 阶段把 flow 绑定到 sink，activate() 启动流程，finalize 阶段停止流程；
+    ///          停止失败会抛异常，进入运行时的清理错误列表。
     class RecordingFlowPlugin final : public IPlugin {
        public:
         /// @brief 构造插件。
         /// @param flow 宿主持有的录制流程。
         explicit RecordingFlowPlugin(std::shared_ptr<RecordingFlow> flow);
 
-        /// @brief 返回插件描述符。参数与返回值见 IPlugin::describe()。
+        /// @brief 返回插件描述符。语义见 IPlugin::describe()。
         /// @return 插件描述符。
         PluginDescriptor describe() const override;
-        /// @brief 装配插件。参数与返回值见 IPlugin::apply()。
+        /// @brief 装配插件。语义见 IPlugin::apply()。
         /// @param context 服务注册视图。
         /// @param scope 资源作用域。
         void apply(Context& context, Scope& scope) override;
-        /// @brief 启动流程。参数与返回值见 IPlugin::activate()。
+        /// @brief 启动流程。语义见 IPlugin::activate()。
         /// @return 成功时为空 Status。
         Status activate() override;
 

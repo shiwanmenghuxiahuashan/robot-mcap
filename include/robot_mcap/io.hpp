@@ -3,8 +3,9 @@
 /// @file
 /// @brief 操作系统文件边界。
 /// @details MCAP 写入器和会话产物只通过这里的接缝访问文件，测试用替身注入读写、同步和
-///          重命名失败。实现位于 src/io/。约定：除 remove() 外，失败一律抛异常，调用方捕获
-///          后转成 Status 或诊断；接口本身不加锁，同一次录制的调用由录制器串行化。
+///          重命名失败。实现位于 src/io/。约定：除 remove() 和 abandon() 外，失败一律抛
+///          异常，调用方捕获后转成 Status 或诊断；接口本身不加锁，同一次录制的调用由录制器
+///          串行化。
 
 #include <cstddef>
 #include <cstdint>
@@ -63,8 +64,10 @@ namespace robot_mcap {
         /// @param path 文件路径。
         virtual void sync_file(const std::filesystem::path& path) = 0;
         /// @brief 同步目录项。
-        /// @details POSIX 对目录调用 fsync。Windows 尝试在 FILE_FLAG_BACKUP_SEMANTICS 句柄上
-        ///          调用 FlushFileBuffers；不支持的文件系统按失败上报，不能当作已确认。
+        /// @details POSIX 对目录调用 fsync。Windows 打开目录句柄后调用 FlushFileBuffers，
+        ///          但当前句柄只请求 FILE_READ_ATTRIBUTES，实测返回 ERROR_ACCESS_DENIED(5)，
+        ///          因此 Sync 模式在 Windows 上会失败；其他不支持该操作的文件系统也按失败
+        ///          上报，不能当作已确认。
         /// @param path 目录路径。
         virtual void sync_directory(const std::filesystem::path& path) = 0;
         /// @brief 在同一文件系统内重命名；失败抛异常。
@@ -83,12 +86,13 @@ namespace robot_mcap {
         /// @param path 文件路径。
         /// @return 文件内容的 SHA-256。
         virtual std::string file_sha256(const std::filesystem::path& path) = 0;
-        /// @brief 递归创建目录；已存在不算失败。
+        /// @brief 递归创建目录；目录已存在不算失败，其他错误抛异常。
         /// @param path 目录路径。
         virtual void create_directories(const std::filesystem::path& path) = 0;
         /// @brief 只创建一层目录，父目录必须已存在。
+        /// @details 新建成功返回 true；目录已存在返回 false；同名文件等其他错误抛异常。
         /// @param path 目录路径。
-        /// @return 目录已存在时返回 false。
+        /// @return 新建成功时返回 true，目录已存在时返回 false。
         virtual bool create_directory_exclusive(const std::filesystem::path& path) = 0;
 
        protected:
@@ -101,10 +105,11 @@ namespace robot_mcap {
     std::shared_ptr<FileSystem> native_file_system();
 
     /// @brief 独占创建文件、一次写入全部字节并关闭。
-    /// @details 创建后的任何一步失败都会先放弃 sink、删除文件，再把异常抛给调用方。
+    /// @details 创建后的任何一步失败都会先放弃 sink、尽力删除文件，再把异常抛给调用方。
     /// @param file_system 文件操作接缝。
     /// @param path 目标路径。
     /// @param bytes 要写入的字节。
+    /// @throws std::exception 创建、写入或关闭失败时抛出；写入或关闭失败会尽力删除半成品。
     void
     write_file(FileSystem& file_system, const std::filesystem::path& path, std::string_view bytes);
 

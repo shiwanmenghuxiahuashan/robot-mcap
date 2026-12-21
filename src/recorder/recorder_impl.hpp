@@ -25,9 +25,9 @@ namespace robot_mcap {
     ///          入队和改控制状态；写线程 run() 出队、写 MCAP、追加旁路行，并在退出
     ///          前完成 finalize()。线程只可能在 start() 成功后存在。
     struct Recorder::Impl {
-        /// @brief 生命周期状态；只沿 Created -> Running -> Stopping -> Stopped 前进。
-        /// @details start 在参数校验之后失败时直接 Created -> Stopped；校验失败则
-        ///          停留在 Created（started 始终为 false）。Running 之外一律拒绝新
+        /// @brief 生命周期状态；正常路径沿 Created -> Running -> Stopping -> Stopped 前进。
+        /// @details start 在参数校验失败时停留在 Created；参数校验通过后目录创建或打开失败
+        ///          时直接 Created -> Stopped（started 始终为 false）。Running 之外一律拒绝新
         ///          消息。所有读写都在 mutex 下。
         enum class State { Created, Running, Stopping, Stopped };
 
@@ -101,7 +101,8 @@ namespace robot_mcap {
         /// @param item 从队列取出的消息元素。
         void process(Item item);
         /// @brief 写线程收尾，按固定顺序发布产物并 set_value。
-        /// @details 只由写线程在 run() 退出时调用一次。
+        /// @details 只在正常停止或失败路径下由写线程调用一次；start() 失败时没有写线程，
+        ///          stop_async() 直接返回已就绪的 StartFailure，不经过这里。
         /// @return 本次录制的最终停止结果。
         StopResult finalize() noexcept;
         /// @brief 提交前校验。
@@ -112,8 +113,8 @@ namespace robot_mcap {
         /// @param publish_time_ns 可选的源发布时间。
         /// @param source_clock 可选的源时钟描述。
         /// @param policy 成功时写入该通道的发布时间策略。
-        /// @details 校验状态、通道、载荷指针、发布时间策略和队列预算；只有 QueueFull
-        ///          会在这里累计 rejected。
+        /// @details 校验状态、通道、载荷指针、发布时间策略和队列预算；状态校验时（已启动
+        ///          且未冻结）的停止提交与队列满一样累计 rejected，参数错误不计数。
         /// @return 提交结果。
         SubmitResult check_submission(
             ChannelId                           channel,
@@ -156,11 +157,12 @@ namespace robot_mcap {
 
         /// @brief start() 在 mutex 下赋值这三项，且只有成功后才创建写线程，此后视为只读；
         ///        写线程和 finalize() 不加锁读取，依靠线程创建提供的 happens-before。
-        ///        session_directory 也是所有 Status.path 的来源。
+        ///        运行期错误状态大多以 session_directory 为 path，启动前参数校验错误可能为空。
         std::shared_ptr<FileSystem> file_system;
         /// @brief 会话目录与发布顺序的持有者；create() 在 start() 里调用。
         std::shared_ptr<detail::SessionArtifacts> artifacts;
-        /// @brief 本会话的绝对目录；清单、诊断和所有 Status.path 都以它为根。
+        /// @brief 本会话的绝对目录；清单、诊断和运行期 Status.path 通常以它为根
+        ///        （启动前参数校验错误可能为空路径）。
         std::filesystem::path session_directory;
 
         /// @brief 以下状态全部由 mutex 保护。
@@ -177,7 +179,8 @@ namespace robot_mcap {
         /// @brief start() 是否进入过。一个 Recorder 只允许一次启动尝试，失败也不重试。
         bool start_attempted = false;
         /// @brief 停止信号：stop_async 和任意失败路径都会置位。正常停止时写线程先排空
-        ///        队列，失败时直接丢弃；置位后 state 至少是 Stopping，提交一律被拒绝。
+        ///        队列，失败时直接丢弃；置位后 state 至少是 Stopping，提交在 Running 之外
+        ///        一律被拒绝。
         bool stop_requested = false;
         /// @brief 失败 latch，只置不清。failed 决定会话终态；writer_failed/timing_failed
         ///        细分原因，并决定 finalize() 里 StopReason 的优先级。
@@ -207,6 +210,7 @@ namespace robot_mcap {
         /// @brief 写线程处理过的消息里 log_time 的最大值；与 first_log_time_ns 成对使用。
         std::optional<std::uint64_t> last_log_time_ns;
         /// @brief start() 的失败原因；started 为 false 且它非空时，stop_async 直接返回它。
+        ///        参数校验失败发生在创建写线程前，也会写入这里供之后 stop_async 返回。
         Status start_error;
         /// @brief 停止时的根因（第一个失败），最终复制进 StopResult.error。
         Status primary_error;

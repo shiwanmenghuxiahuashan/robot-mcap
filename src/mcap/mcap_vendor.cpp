@@ -1,8 +1,9 @@
 /// @file
-/// @brief 上游 MCAP 的唯一实现单元（unity TU）。
-/// @details MCAP_IMPLEMENTATION 只能在这里展开一次，否则头文件里的函数和全局对象会在
-///          多个 TU 中重复定义。上游版本由 cmake/Dependencies.cmake 的 GIT_TAG 固定
-///          （当前 v2.2.0），版本字符串从上游头文件读取，不在这里手写。
+/// @brief 上游 MCAP 在核心库中的唯一实现单元（unity TU）。
+/// @details 核心库内 MCAP_IMPLEMENTATION 只能在这里展开一次，否则头文件里的函数和全局
+///          对象会在多个 TU 中重复定义；benchmark 的同版对照插件在独立库中另有展开。
+///          上游版本由 cmake/Dependencies.cmake 的 GIT_TAG 固定（当前 v2.2.0），版本字符串
+///          从上游头文件读取，不在这里手写。
 #define MCAP_IMPLEMENTATION
 #include <mcap/reader.hpp>
 #include <mcap/writer.hpp>

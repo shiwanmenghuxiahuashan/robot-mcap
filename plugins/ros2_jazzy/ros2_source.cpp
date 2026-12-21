@@ -79,7 +79,8 @@ namespace robot_mcap::ros2 {
 
             /// @note 六个服务都必需：配置、诊断、计数由宿主绑定，IMessageSink、
             ///       IRecordingStatus、IPrecheckRegistry 由 RecordingFlowPlugin 提供。依赖排序
-            ///       保证 flow 先 apply/activate，因此 activate() 时核心已经在录制。
+            ///       保证 flow 先 apply/activate，因此 activate() 时核心已在录制（仍检查
+            ///       recording() 以防直接调用或装配异常）。
             PluginDescriptor describe() const override {
                 PluginDescriptor descriptor;
                 descriptor.id = "ros2_source";
@@ -98,7 +99,7 @@ namespace robot_mcap::ros2 {
 
             /// @note 装配阶段：取服务、加载每个 topic 的 Schema、创建节点、注册关停回调。
             ///       load_message_schema 返回失败只记诊断并继续，required topic 会在预检阶段导致
-            ///       启动失败；加载或建节点抛出的异常则中止 apply，由 runtime 回滚。
+            ///       启动失败；加载、建节点或注册预检抛出的异常则中止 apply，由 runtime 回滚。
             void apply(Context& context, Scope& scope) override {
                 config_                = context.require<IRos2SourceConfig>();
                 diagnostics_           = context.require<IRos2Diagnostics>();
@@ -124,8 +125,8 @@ namespace robot_mcap::ros2 {
                     topics_.push_back(std::move(state));
                 }
 
-                /// @note rclcpp 默认拒绝同一 context 内的重名节点，进程内自增后缀让多个插件
-                ///       实例（测试或并行录制）可以共存。
+                /// @note 进程内自增后缀让多个插件实例（测试或并行录制）的节点名互不相同。
+                ///       rcl 未强制节点名唯一，同域重名时可能替换已有同名节点而非创建失败。
                 static std::atomic<std::uint64_t> node_counter{0};
                 std::string                       node_name = config_->options().node_name;
                 if (node_name.empty()) {
@@ -179,7 +180,8 @@ namespace robot_mcap::ros2 {
                 using clock         = std::chrono::steady_clock;
                 const auto deadline = clock::now() + std::chrono::seconds(2);
                 /// @note 20 ms 轮询、2 秒上限：兼顾 DDS 发现延迟和启动延迟；超时后不再等待，
-                ///       由下面逐项检查给出具体失败原因。
+                ///       由下面逐项检查给出具体失败原因。轮询只等待 required 且 allow_late 为
+                ///       false 的 topic。
                 for (;;) {
                     const auto graph = node_ ? node_->get_topic_names_and_types()
                                              : std::map<std::string, std::vector<std::string>>{};
@@ -298,8 +300,8 @@ namespace robot_mcap::ros2 {
            private:
             /// @brief 每个配置 topic 的运行时状态。
             /// @details option/schema 在 apply() 后只读；present_at_start 在预检阶段写一次；
-            ///          其余字段只由 executor 线程修改（首次 discover() 发生在线程启动之前），
-            ///          因此不需要加锁。
+            ///          其余字段只由 executor 线程修改（activate() 在启动线程之前的首次
+            ///          discover() 也在同一控制路径完成），因此不需要加锁。
             struct TopicState {
                 Ros2TopicOption option;
                 SchemaText      schema;
@@ -316,7 +318,8 @@ namespace robot_mcap::ros2 {
             /// @brief 定时器回调（executor 线程）：重扫 topic 图，为刚出现或类型已匹配的
             ///        topic 建订阅。
             /// @details 每个 topic 最多成功订阅一次；stopping_ 由宿主线程置位，用于让回调尽早
-            ///          退出，但正在进行的这一轮仍可能完成。
+            ///          退出，但正在进行的这一轮仍可能完成。首次同步 discover() 在 executor
+            ///          线程启动前由 activate() 调用。
             void discover() {
                 if (stopping_.load() || !node_) {
                     return;
@@ -370,7 +373,8 @@ namespace robot_mcap::ros2 {
             /// @note 先用同一份 Schema 注册 MCAP channel，再创建通用订阅；channel id 固定后
             ///       回调只引用它。已知副作用：订阅创建失败时 channel 已经注册，会留下一个
             ///       0 消息的通道。Schema 无效、注册失败或订阅创建失败都只记诊断并返回 false；
-            ///       定时器每 200 ms 重试，因此这些诊断可能重复追加。
+            ///       定时器每 200 ms 重试，因此这些诊断可能重复追加；订阅成功后 discover()
+            ///       跳过该 topic，不再重试。
             bool create_subscription(std::size_t index) {
                 auto& state = topics_[index];
                 if (!state.schema.ok()) {
@@ -385,10 +389,11 @@ namespace robot_mcap::ros2 {
                     return false;
                 }
                 /// @note CDR 载荷不统一携带可用的时间字段，适配层也不解码消息；发布时间只能
-                ///       来自 rmw source timestamp。用 PerMessage 允许部分消息有源时间、其余由
-                ///       核心回填 log_time 并在 timing.ndjson 标记回填行。metadata 带
-                ///       offered_qos_profiles：metadata.yaml 不在时（例如只拷贝了 .mcap），
-                ///       rosbag2 从 Channel 记录里恢复回放 QoS。
+                ///       来自 rmw source timestamp（Humble 回调没有 MessageInfo，始终留空）。
+                ///       用 PerMessage 允许部分消息有源时间、其余由核心回填 log_time 并在
+                ///       timing.ndjson 标记回填行。metadata 带 offered_qos_profiles：
+                ///       metadata.yaml 不在时（例如只拷贝了 .mcap），rosbag2 从 Channel 记录里
+                ///       恢复回放 QoS。
                 const robot_mcap::ChannelSpec spec{
                     state.option.topic,
                     "cdr",
@@ -451,7 +456,8 @@ namespace robot_mcap::ros2 {
 
             /// @brief 单线程 executor 保证回调串行，state 的计数和 *_reported 标志无需原子。
             /// @details log_time 是采集入口时间：优先 rmw 的 received_timestamp（Unix epoch
-            ///          纳秒），中间件填 0 时回退 now_ns()。publish_time 取 rmw 的
+            ///          纳秒），中间件填 0 时回退 now_ns()；Humble 回调没有 MessageInfo，传入
+            ///          零初始化结构，因此 log_time 总是走 now_ns()。publish_time 取 rmw 的
             ///          source_timestamp，即发布端写入时间，不是消息里的 header.stamp；为 0 时
             ///          留空，由核心按 PerMessage 策略回填并标记。sequence 固定 0：适配层不使用
             ///          rmw 的 publication_sequence_number；source_clock 为空，不携带设备时钟

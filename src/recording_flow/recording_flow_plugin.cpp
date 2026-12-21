@@ -6,7 +6,7 @@
 
 /// @file
 /// @brief 组合层：录制流程和插件运行时唯一相遇的翻译单元。
-/// @details recording_flow.cpp 不包含插件 SDK 类型，plugin_runtime.cpp 不包含录制类型。
+/// @details recording_flow.cpp 不包含插件装配代码，plugin_runtime.cpp 不包含录制类型。
 ///          插件在 apply() 接入 sink 并公开服务，在 activate() 启动录制，在 finalize()
 ///          停止录制——此时数据源已 stop 并 wait 完毕，核心可以安全收尾。
 namespace robot_mcap {

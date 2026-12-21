@@ -187,7 +187,8 @@ namespace robot_mcap::ros2 {
 
     /// @brief 写 metadata.yaml 并改写 manifest.json。
     /// @details 只处理 v1 的单数据卷 files[0]。失败路径统一走 fail()，已写好的 MCAP 保持不动；
-    ///          成功时先落 metadata.yaml，再让清单可见。
+    ///          成功时先落 metadata.yaml，再让清单可见；清单改写失败会返回错误，此时磁盘上可能
+    ///          已有 metadata.yaml 而清单未更新，读取方应以清单为准。
     Status Ros2MetadataWriter::write(
         const std::filesystem::path& session_directory,
         const Ros2SourceOptions&     source_options,
@@ -203,7 +204,7 @@ namespace robot_mcap::ros2 {
         }
 
         /// @note durability 缺失按 close 处理。后续所有 value() 都假定字段类型正确；遇到类型
-        ///       不符会抛 type_error，本函数没有捕获，违反返回 Status 的约定。
+        ///       不符会抛 type_error，本函数没有捕获，违反返回 Status 的约定（已知问题 F-07）。
         const bool sync = manifest.contains("durability") &&
                           manifest["durability"].value("requested_mode", "close") == "sync";
 
@@ -280,10 +281,11 @@ namespace robot_mcap::ros2 {
             const std::chrono::nanoseconds duration{static_cast<std::int64_t>(duration_ns)};
 
             /// @note 以下字段是 rosbag2 的外部契约：version 9 对应 Jazzy 的
-            ///       rosbag2_bagfile_information；storage_identifier 必须为 "mcap"；
-            ///       relative_file_paths/files 指向会话目录内的真实文件；starting_time 为
-            ///       Unix epoch 纳秒，duration 为纳秒；compression_* 空串表示未压缩；ros_distro
-            ///       固定 jazzy。bag_size 按 Jazzy 头文件说明不会序列化。
+            ///       rosbag2_bagfile_information（Humble 用头文件默认的 version 5）；
+            ///       storage_identifier 必须为 "mcap"；relative_file_paths/files 指向会话目录内
+            ///       的真实文件；starting_time 为 Unix epoch 纳秒，duration 为纳秒；
+            ///       compression_* 空串表示未压缩；ros_distro 固定 jazzy（仅非 Humble 分支）。
+            ///       bag_size 按 Jazzy 头文件说明不会序列化。
 #ifndef ROBOT_MCAP_ROS2_HUMBLE
             metadata.version = 9;
 #endif
@@ -340,8 +342,9 @@ namespace robot_mcap::ros2 {
                     topic.type = schema->second->name;
                 }
                 /// @note Jazzy 的 TopicMetadata::offered_qos_profiles 是 vector<rclcpp::QoS>，
-                ///       序列化后包含完整策略列表和默认值。type_description_hash 保持空：核心不写
-                ///       REP-2011 类型哈希，rosbag2 自录文件这里通常是 RIHS01_...。
+                ///       序列化后包含完整策略列表和默认值；Humble 分支手工序列化成 YAML。
+                ///       type_description_hash 保持空：核心不写 REP-2011 类型哈希，rosbag2 自录
+                ///       文件这里通常是 RIHS01_...。
                 const auto qos = qos_by_topic.find(channel->topic);
 #ifndef ROBOT_MCAP_ROS2_HUMBLE
                 topic.offered_qos_profiles.push_back(

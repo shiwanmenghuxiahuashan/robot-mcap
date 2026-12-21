@@ -57,8 +57,8 @@ namespace robot_mcap::ros2 {
     };
 
     /// @brief 插件实例配置。
-    /// @details node_name 会追加进程内自增后缀，避免同进程多实例创建重名 ROS 节点
-    ///          （rclcpp 默认拒绝重名）。
+    /// @details node_name 会追加进程内自增后缀，让同进程多实例的节点名互不相同；
+    ///          rcl 未强制节点名唯一，同域重名时可能替换已有同名节点而非创建失败。
     struct Ros2SourceOptions {
         std::vector<Ros2TopicOption> topics;  ///< 要录制的 topic 列表。
         std::string                  node_name = "robot_mcap_ros2_source";  ///< 节点名基础值。
@@ -88,8 +88,8 @@ namespace robot_mcap::ros2 {
     };
 
     /// @brief 宿主绑定的诊断收集服务。
-    /// @details add() 会从装配/预检线程和 executor 线程调用，snapshot() 来自收尾或测试线程，
-    ///          实现必须线程安全；snapshot() 返回拷贝。
+    /// @details add() 会在装配/预检/收尾线程和 executor 线程调用，snapshot() 来自收尾或测试
+    ///          线程，实现必须线程安全；snapshot() 返回拷贝。
     class IRos2Diagnostics {
        public:
         virtual ~IRos2Diagnostics() = default;
@@ -152,7 +152,7 @@ namespace robot_mcap::ros2 {
     /// @details type 是调用方传入的原始类型名；成功时 encoding 恒为 "ros2msg"（含 .idl
     ///          回退）；data 是写给外部读取方的拼接定义文本，属于落盘契约，不能随意改格式。
     ///          ok() 还要求 data 非空，因此安装为 0 字节的合法定义（如 std_msgs/msg/Empty）
-    ///          会被判为不可用。
+    ///          会被判为不可用。成功时 error 为空，失败时 error 非空且 data 为空。
     struct SchemaText {
         std::string type;      ///< 原始类型名。
         std::string encoding;  ///< 恒为 ros2msg。
@@ -184,7 +184,7 @@ namespace robot_mcap::ros2 {
     /// @details 宿主必须在 PluginRuntime::stop() 之后调用 write()。它读取已发布的终态清单和
     ///          MCAP，用 Jazzy rosbag2 metadata API 写 metadata.yaml，再以临时文件加重命名
     ///          的方式改写 manifest.json 的 ros2_replay 与 diagnostics；核心不链接 ROS。失败
-    ///          时尽力把 ros2_replay 标成 failed。
+    ///          时尽力把 ros2_replay 标成 failed；清单解析失败等无法改写时直接返回错误。
     class Ros2MetadataWriter {
        public:
         /// @brief 构造收尾写入器。

@@ -31,9 +31,10 @@ namespace {
 
     /// @brief 测试规模与时间/序号公式常量。
     /// @details 直接路径录 4096 条 256 字节消息，消息量足以暴露顺序、编号或截断错误；runtime
-    ///          路径沿用 MockSourcePlugin 的默认规模 2048 条 128 字节消息。两组共用同一套时间/
-    ///          序号规则：log time 每条加 1 ms，publish time 再加 7 ns，wire sequence =
-    ///          7 + index * 3。数值刻意非零、非连续，字段互换或重新编号都会在比对时失败。
+    ///          路径显式设置 2048 条 128 字节消息，不依赖 MockSourcePlugin 默认值。两组共用
+    ///          同一套时间/序号规则：log time 每条加 1 ms，publish time 再加 7 ns，wire
+    ///          sequence = 7 + index * 3。数值刻意非零、非连续，字段互换或重新编号都会在比对时
+    ///          失败。
     constexpr std::uint32_t kDirectMessages      = 4096;
     constexpr std::size_t   kDirectPayloadBytes  = 256;
     constexpr std::uint32_t kRuntimeMessages     = 2048;
@@ -256,7 +257,7 @@ namespace {
     /// @brief 把第一个会话读回后原样重放进第二个 Recorder，再读回并逐字段比较。
     /// @details 重放使用 submit_owned，通道按读回的 schema 元数据重新注册；这验证数据契约在
     ///          “读 -> 写”第二遍后仍然成立，也验证用读回描述在新 Recorder 中注册通道不会改变
-    ///          任何字段。
+    ///          任何字段。通道策略用 PerMessage，因为读回记录都带 publish time。
     void replay_session(
         const std::filesystem::path& first_session,
         const std::filesystem::path& replay_parent
@@ -317,7 +318,8 @@ namespace {
         robot_mcap_test::MockSourceConfig config;
         /// @note message 数、载荷、schema、publish offset 和 sequence 参数都显式写回测试常量，
         ///       避免支持件默认值变动后 runtime 场景悄悄换口径。时间起点/步长、topic 和 encoding
-        ///       仍用 MockSourceConfig 默认值，改动默认值时这里必须同步。
+        ///       仍用 MockSourceConfig 默认值，改动默认值时这里必须同步；publish_time_policy
+        ///       同样沿用支持件默认值 PerMessage。
         config.message_count          = kRuntimeMessages;
         config.payload_size           = kRuntimePayloadBytes;
         config.schema                 = mock_schema();

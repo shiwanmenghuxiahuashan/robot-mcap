@@ -76,8 +76,8 @@ namespace robot_mcap::detail {
             return load_error(path_, "plugin module entry point is missing");
         }
         /// @note 只接受精确匹配的 ABI 版本：结构布局可能随版本变化，用 >= 比较会让宿主按
-        ///       未知布局读取新模块。plugin_id 和两个函数指针也必须齐全，否则运行时既无法
-        ///       识别也无法销毁插件对象。
+        ///       未知布局读取新模块。plugin_id 必须非空，create/destroy 两个函数指针也必须
+        ///       齐全，否则运行时既无法识别也无法销毁插件对象。
         const RobotMcapPluginModuleV1* module = entry();
         if (module == nullptr || module->abi_version != kPluginModuleAbiVersion ||
             module->plugin_id == nullptr || module->plugin_id[0] == '\0' ||
@@ -111,7 +111,7 @@ namespace robot_mcap::detail {
     }
 
     /// @brief 返回模块声明的 id。
-    /// @pre load() 成功且未 unload()；unload() 后 module_ 悬空，这里不做检查。
+    /// @pre load() 成功且未 unload()；unload() 不清空 module_，unload() 后调用是未定义行为。
     /// @return 插件 id 视图。
     std::string_view NativeModule::plugin_id() const noexcept {
         if (module_ == nullptr || module_->plugin_id == nullptr) {

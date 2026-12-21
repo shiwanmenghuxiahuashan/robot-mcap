@@ -51,7 +51,8 @@ namespace robot_mcap::detail {
                 const bool wrote = static_cast<bool>(file);
                 /// @note 先 close 再删除：Windows 不允许删除被打开的文件。
                 file.close();
-                /// @note 删除失败被忽略：探测文件名唯一，残留不影响后续会话，也不应判预检失败。
+                /// @note 删除失败被忽略：探测文件名仅在本进程内唯一，残留的同名文件会被下次
+                ///       以 trunc 覆盖，不影响后续会话，也不应判预检失败。
                 std::filesystem::remove(probe, error);
                 if (!wrote) {
                     return {"", false, "writing the output probe failed"};

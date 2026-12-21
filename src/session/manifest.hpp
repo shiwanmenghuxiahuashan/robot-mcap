@@ -35,7 +35,7 @@ namespace robot_mcap::detail {
     /// @brief 单个数据卷的事实快照。
     /// @details path 未 finalize 时指向 *.partial，finalize 后指向最终名，同时决定
     ///          files[].path 和 channels[].file_path。state 由 finalized/present 推出：
-    ///          已 rename → "finalized"，存在但未完成 → "partial"，不存在或不可信 →
+    ///          已 rename → "finalized"，存在但未完成 → "partial"，无法确认存在 →
     ///          "unknown"；未知统计保持 nullopt，渲染成 null（契约第 4 节）。
     struct FileFacts {
         std::filesystem::path        path;               ///< 当前路径，可能是 .partial。
@@ -86,11 +86,11 @@ namespace robot_mcap::detail {
 
     /// @brief 一次清单发布的返回值。
     /// @details manifest_published 只在临时清单 rename 成功后为 true，不表示目录 sync
-    ///          已确认。error 一般保留第一个失败；rename 失败会覆盖更早的持久化错误，
-    ///          顺序见实现文件。
+    ///          已确认。error 一般保留第一个失败；写临时清单或 rename 清单失败会覆盖更早的
+    ///          持久化错误，顺序见实现文件。
     struct PublishResult {
         bool   manifest_published = false;  ///< 清单是否已 rename 到正式名。
-        Status error;                       ///< 第一个错误，成功时为空。
+        Status error;                       ///< 清单发布阶段的失败，成功时为空。
     };
 
     /// @brief v1 布局固定的配置文件名。

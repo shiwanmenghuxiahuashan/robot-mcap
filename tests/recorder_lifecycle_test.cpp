@@ -1,6 +1,6 @@
 /// @file
 /// @brief Recorder 生命周期集成测试：直接驱动公开 API，验证会话从 start 到 stop 的状态机、
-/// @details 有界队列、写线程与磁盘产物（MCAP、timing 旁路、manifest）。
+/// 有界队列、写线程与磁盘产物（MCAP、timing 旁路、manifest）。
 ///
 ///          参数：argv[1] 是输出根目录，argv[2] 是可选的会话夹具目录。每个用例各自建子目录
 ///          并使用真实文件系统；需要故障的用例经 FileSystem/OutputSink 注入。CHECK 失败即
@@ -69,7 +69,7 @@ namespace {
     } while (false)
 
     /// @brief CHECK_OK 把 Status 的 operation/path/detail 带进异常，失败时能直接看出是哪个
-    /// @details 产物、哪一步出错。
+    ///        产物、哪一步出错。
     void check_ok(const Status& status) {
         if (!status.ok()) {
             throw std::runtime_error(
@@ -89,7 +89,7 @@ namespace {
         return result;
     }
 
-    /// @brief 载荷前 4 字节是小端 sequence，落盘后按内容识别消息，验证乱序、去重和丢失；
+    /// @brief 载荷前 4 字节是小端 sequence，落盘后按内容识别消息，验证乱序、去重和丢失。
     /// @details 其余字节填 0xA5，使不同长度的载荷也能区分。
     std::vector<std::byte> sequence_payload(std::uint32_t sequence, std::size_t size = 8) {
         std::vector<std::byte> result(std::max<std::size_t>(size, 4), std::byte{0xA5});
@@ -119,7 +119,8 @@ namespace {
         return message;
     }
 
-    /// @note 默认选项把队列压到 1 MiB；默认的 64 MiB 会让队列边界用例难以触发。
+    /// @note 默认选项把队列压到 1 MiB；默认的 64 MiB 会让普通用例更难触发队列边界。
+    ///       队列满边界用例仍会单独把预算设为 8 字节。
     RecorderOptions base_options(const std::filesystem::path& parent, std::string session_id) {
         RecorderOptions options;
         options.parent_directory = parent;
@@ -634,8 +635,8 @@ namespace {
         BlockingPoint& point_;
     };
 
-    /// @details OutputSink 的故障注入开关：可在任意一次 write、flush 或 close 上抛异常，
-    ///          分别模拟磁盘写满、fsync 失败和关闭失败。
+    /// @details OutputSink 的故障注入开关：可在任意一次 write、flush 或 close 上抛异常。
+    ///          write/flush 分别模拟写盘/刷出失败，close 模拟关闭失败。
     struct SinkControl {
         std::atomic<bool> fail_write{false};
         std::atomic<bool> fail_flush{false};
@@ -2157,8 +2158,8 @@ namespace {
     }
 
     /// @brief 第 2 行 timing 追加失败：MCAP 已完整写入 2 条消息，旁路保留 1 行并停在
-    /// @details .partial，整场会话 state=failed；诊断 timing_io_error 带失败消息的 log_time 和
-    ///          topic。失败意味着时间证据损坏被隐藏，或反过来丢弃已完整的 MCAP。
+    /// .partial，整场会话 state=failed；诊断 timing_io_error 带失败消息的 log_time 和
+    /// topic。失败意味着时间证据损坏被隐藏，或反过来丢弃已完整的 MCAP。
     void test_timing_failure(const std::filesystem::path& root) {
         const auto parent = root / "timing-failure";
         reset_directory(parent);
@@ -2234,8 +2235,8 @@ namespace {
     }
 
     /// @brief 收尾期 timing 失败：close 失败时旁路留在 .partial，摘要按部分内容计算；rename
-    /// @details 失败时数据卷仍 finalized，但清单引用 .partial，停止原因为 PublishFailure/rename。
-    ///          两者都要求会话 failed 且数据不丢。
+    /// 失败时数据卷仍 finalized，但清单引用 .partial，停止原因为 PublishFailure/rename。
+    /// 两者都要求会话 failed 且数据不丢。
     void test_timing_close_and_rename_failure(const std::filesystem::path& root) {
         {
             const auto parent = root / "timing-close-failure";
@@ -2617,7 +2618,7 @@ namespace {
     }
 
     /// @brief sha256_hex 的已知答案：空串、abc、64 字节跨块输入。摘要错误会让清单和 timing
-    /// @details 的 sha256 全部失真。
+    /// 的 sha256 全部失真。
     void test_sha256_vectors() {
         CHECK(
             robot_mcap::sha256_hex("") ==
@@ -2637,7 +2638,7 @@ namespace {
 }  // namespace
 
 /// @brief 用例按固定顺序串行执行，共用 argv[1] 下的 recorder_lifecycle 根目录；任一步
-/// @details 抛异常即停止并返回 1。夹具目录可选：未提供时跳过黄金用例，便于单独运行调试。
+/// 抛异常即停止并返回 1。夹具目录可选：未提供时跳过黄金用例，便于单独运行调试。
 /// @brief 测试入口。
 /// @param argc 参数个数。
 /// @param argv 参数数组。

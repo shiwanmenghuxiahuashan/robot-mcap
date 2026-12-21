@@ -55,7 +55,7 @@ namespace robot_mcap {
 
     /// @brief 撤销最多一次。
     /// @details CAS 成功者才取出并执行回调。调用可能来自析构，因此吞掉撤销过程中的所有
-    ///          异常；注册表本身会在运行时关闭时整体清理。
+    ///          异常；服务注册表会在运行时关闭时整体清理。
     void RegistrationHandle::reset() noexcept {
         if (!state_) {
             return;
@@ -79,7 +79,7 @@ namespace robot_mcap {
         }
     }
 
-    /// @brief 句柄仍持有未撤销的注册时返回 true；reset() 之后返回 false。
+    /// @brief 句柄仍持有未撤销的注册时返回 true；reset() 或移动之后返回 false。
     RegistrationHandle::operator bool() const noexcept {
         return state_ && state_->active.load();
     }

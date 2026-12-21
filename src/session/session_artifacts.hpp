@@ -102,7 +102,8 @@ namespace robot_mcap::detail {
             const std::optional<SourceClock>& source_clock
         );
         /// @brief 关闭旁路 sink。
-        /// @details 没写过行时是空操作。返回失败也保留文件内容，供失败清单引用。
+        /// @details sink 不存在时（从未写过行或已经关闭）是空操作。返回失败也保留文件内容，
+        ///          供失败清单引用。
         /// @return 关闭结果。
         Status close_timing() noexcept;
         /// @brief 返回时间旁路只读快照。
@@ -114,7 +115,8 @@ namespace robot_mcap::detail {
         /// @brief 完成时间旁路发布。
         /// @pre 已调用 close_timing()。
         /// @details 0 行时删除空旁路；data_finalized=false 时保留 *.partial 不 rename。
-        ///          rename 失败返回 Status 且旁路留在 partial，清单据此写 state="partial"。
+        ///          rename 失败返回 Status 且旁路留在 partial，清单据此写 state="partial"
+        ///          （若摘要也失败则写 "unknown"）。
         /// @param data_finalized 数据卷是否已完成发布。
         /// @return 成功时为空 Status。
         Status finalize_timing(bool data_finalized);
@@ -127,16 +129,17 @@ namespace robot_mcap::detail {
 
         /// @brief 写出并发布 manifest.json。
         /// @details 写 manifest.json.tmp →（Sync 模式）按数据卷、旁路、配置、临时清单的顺序
-        ///          sync → rename 为 manifest.json → sync 会话目录和父目录。noexcept，所有
-        ///          失败折进返回值。manifest_published 只代表 rename 完成，不代表目录 sync
-        ///          成功。
+        ///          sync → rename 为 manifest.json →（Sync 模式）sync 会话目录和父目录。
+        ///          noexcept，所有失败折进返回值。manifest_published 只代表 rename 完成，
+        ///          不代表目录 sync 成功。
         /// @param input 清单渲染所需的全部事实。
         /// @return 发布结果。
         PublishResult publish_manifest(const ManifestInput& input) noexcept;
 
        private:
         /// @brief 把 FileSystem 的异常折成 Status。
-        /// @details operation/path 会原样进入 StopResult.error。
+        /// @details 返回的 operation/path 保持原样；测试按这两项断言失败来源，是否进入
+        ///          StopResult.error 取决于它是否为本次发布保留的首个失败。
         /// @param path 要同步的文件。
         /// @return 成功时为空 Status。
         Status sync_file_checked(const std::filesystem::path& path) noexcept;

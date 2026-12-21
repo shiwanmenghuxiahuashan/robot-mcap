@@ -23,22 +23,23 @@ namespace robot_mcap {
         /// @brief 析构；文件仍打开时直接放弃，不会隐式 finish()。
         ~McapFile();
 
-        /// @brief 录制器不可拷贝。
+        /// @brief McapFile 不可拷贝。
         McapFile(const McapFile&) = delete;
-        /// @brief 录制器不可拷贝赋值。
+        /// @brief McapFile 不可拷贝赋值。
         McapFile& operator=(const McapFile&) = delete;
 
         /// @brief 独占创建 path 并打开 MCAP。
         /// @details path 为空、含内嵌 NUL 或 chunk_size_bytes 为 0 时返回错误；路径已存在时
-        ///          也失败，不覆盖旧文件。同一对象只绑定一个文件，成功打开后不可再次 open()。
+        ///          也失败，不覆盖旧文件。同一对象只绑定一个文件，首次独占创建成功后即使
+        ///          后续失败也不可再次 open()。
         /// @param path 数据文件路径。
         /// @param options 打开选项。
         /// @return 成功时为空 Status。
         Status open(const std::filesystem::path& path, const FileOptions& options = {});
         /// @brief 注册通道并返回从 1 开始的 id。
         /// @details 相同 topic 和完全相同的描述会复用已有 id；描述冲突只拒绝本次注册，写入器
-        ///          保持打开。底层 I/O 失败会放弃文件，之后 is_open() 为 false，所有调用都
-        ///          返回错误。
+        ///          保持打开。底层异常会放弃文件，之后 is_open() 为 false，register_channel、
+        ///          write 和 finish 都返回错误。
         /// @param spec 通道描述。
         /// @param id 成功时写入从 1 开始的通道 ID。
         /// @return 成功时为空 Status。
@@ -56,7 +57,7 @@ namespace robot_mcap {
         Status finish();
 
         /// @brief 返回写入器是否仍打开。
-        /// @return 致命 I/O 失败后或 finish() 之后为 false。
+        /// @return open() 成功前、致命失败后或 finish() 之后为 false。
         bool is_open() const noexcept;
 
        private:

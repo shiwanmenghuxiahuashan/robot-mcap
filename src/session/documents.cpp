@@ -138,9 +138,10 @@ namespace robot_mcap::detail {
 
     }  // namespace
 
-    /// @brief 配置快照记录的是构建和启动时的实际选项，不是可调参数：compression 与 rotate 对应当前
-    /// @details McapFile 的单卷不压缩配置。新增写入选项时要同步这里，否则快照会与实际写入行为不符，
-    ///          读取端无法复现会话。
+    /// @brief 渲染 recording-config.json。
+    /// @details 快照记录的是构建和启动时的实际选项，不是可调参数：compression、chunking
+    ///          等对应当前 McapFile 的单卷不压缩配置。新增写入选项时要同步这里，否则快照
+    ///          会与实际写入行为不符，读取端无法复现会话。
     ///          schema_version 是整数 1，不是字符串（契约第 1 节）。
     std::string render_config_json(const ConfigSnapshot& snapshot) {
         std::string out;
@@ -149,7 +150,8 @@ namespace robot_mcap::detail {
         out += "  \"session_id\": " + json_string(snapshot.session_id) + ",\n";
         out += "  \"writer\": {\n";
         out += "    \"version\": " + json_string(snapshot.writer_version) + ",\n";
-        /// @note 通用核心写空 profile；03-ros2 夹具里的 "ros2" profile 需要适配层生成。
+        /// @note 通用核心固定写空 profile；03-ros2 夹具里的 "ros2" profile 当前没有代码
+        ///       生成，契约第 5 节要求的适配层写入尚未实现。
         out += "    \"profile\": \"\",\n";
         out += "    \"chunk_size_bytes\": " + std::to_string(snapshot.chunk_size_bytes) + ",\n";
         out += "    \"compression\": \"none\",\n";
@@ -171,9 +173,10 @@ namespace robot_mcap::detail {
         return out;
     }
 
-    /// @brief 按契约第 4 节渲染完整清单。字段名、取值字符串和 null 语义是磁盘契约；缩进和字段
-    /// @details 顺序不是契约，读取端按字段名解析。files 目前固定一项（每会话单卷），channels 可以
-    ///          为空（会话内从未注册通道）。所有路径都写成相对会话根的裸文件名。
+    /// @brief 按契约第 4 节渲染完整清单。
+    /// @details 字段名、取值字符串和 null 语义是磁盘契约；缩进和字段顺序不是契约，读取端
+    ///          按字段名解析。files 目前固定一项（每会话单卷），channels 可以为空（会话内
+    ///          从未注册通道）。所有路径都写成相对会话根的裸文件名。
     std::string render_manifest_json(const ManifestInput& input) {
         std::string out;
         out += "{\n";
@@ -184,7 +187,8 @@ namespace robot_mcap::detail {
             "  \"state\": " + json_string(input.session_finalized ? "finalized" : "failed") + ",\n";
         out += "  \"files\": [\n";
         /// @note files[].state 三态：已 rename → finalized；存在但未完成 → partial；
-        ///       文件不存在或统计不可信 → unknown（契约第 4 节）。
+        ///       无法确认文件存在 → unknown（契约第 4 节）。未知统计字段另按 nullopt 写成
+        ///       null。
         const std::string file_state =
             input.data.finalized ? "finalized" : (input.data.present ? "partial" : "unknown");
         out += "    {\n";
@@ -311,10 +315,10 @@ namespace robot_mcap::detail {
         return out;
     }
 
-    /// @brief 一行一个紧凑 JSON 对象，键顺序固定，行尾是 '\n'（契约第 3 节）。message_ordinal 和
-    /// @details channel_id 写 JSON 数字；source_clock.value 写十进制字符串以保留原始 64 位整数。
-    ///          行格式是磁盘契约：字段名或编码方式变了，读取端和 test_timing_fixture 的逐字节
-    ///          比较都会失败。
+    /// @brief 一行一个紧凑 JSON 对象，键顺序固定，行尾是 '\n'（契约第 3 节）。
+    /// @details message_ordinal 和 channel_id 写 JSON 数字；source_clock.value 写十进制
+    ///          字符串以保留原始 64 位整数。行格式是磁盘契约：字段名或编码方式变了，读取端
+    ///          和 test_timing_fixture 的逐字节比较都会失败。
     std::string render_timing_row(
         std::uint64_t                     ordinal,
         ChannelId                         channel,

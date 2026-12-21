@@ -23,9 +23,10 @@ namespace robot_mcap::detail {
     bool valid_session_id(std::string_view value);
 
     /// @brief 校验通道描述的形状。
-    /// @details topic、message_encoding 以及可选的 schema 字段必须非空、是合法 UTF-8，
-    ///          且长度放得进 MCAP 的 uint32 长度字段。不去重、不比较已有通道，这两件事由
-    ///          McapFile 在 writer 锁内完成。
+    /// @details topic、message_encoding 以及可选的 schema 字段（name/encoding）必须非空、
+    ///          是合法 UTF-8，且长度放得进 MCAP 的 uint32 长度字段；schema data 只受长度
+    ///          限制、不做 UTF-8 校验。metadata 的 key 必须非空，key/value 都是 UTF-8 且
+    ///          长度可表示。不去重、不比较已有通道，这两件事由 McapFile 在 writer 锁内完成。
     /// @param spec 待校验的通道描述。
     /// @return 合法时为 true。
     bool valid_channel_spec(const ChannelSpec& spec);

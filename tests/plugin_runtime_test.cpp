@@ -167,7 +167,8 @@ namespace {
     }
 
     /// @details 测试插件外壳：apply/activate 行为由用例传入的 lambda 决定，只写该用例关心的钩子。
-    ///          描述符里的 id 必须与工厂注册名一致，运行时在 start() 时校验 describe().id。
+    ///          描述符里的 id 由 add_plugin() 原样传给工厂；运行时在 start() 校验 describe().id
+    ///          必须与工厂注册名一致。
     class TestPlugin final : public IPlugin {
        public:
         using Apply = std::function<void(Context&, Scope&)>;
@@ -215,9 +216,8 @@ namespace {
     }
 
     /// @details IRecordingSink 的测试替身：不写任何数据，只记录 start/stop 次数并返回可注入的结果。
-    ///          用来隔离 RecordingFlow 的编排逻辑。fail_start
-    ///          模拟核心打开会话失败（目录占用、磁盘错误）， stop_result
-    ///          模拟核心收尾失败（写盘或同步失败）。
+    ///          用来隔离 RecordingFlow 的编排逻辑。fail_start 模拟核心打开会话失败（目录占用、
+    ///          磁盘错误），stop_result 模拟核心收尾失败（写盘或同步失败）。
     class FakeSink final : public IRecordingSink {
        public:
         FakeSink(EventLog& log, std::filesystem::path output_directory)
@@ -290,11 +290,10 @@ namespace {
 
     /// @brief 核心顺序用例：三插件依赖图加一个宿主服务。
     /// @details provider_a 提供 ITestServiceA，consumer_b 依赖它；host_consumer_c 依赖宿主绑定的
-    ///          IHostService。
-    ///          选择顺序故意把消费者排在提供者前面，断言解析器按依赖重排，平局时保持选择顺序。
-    ///          关闭阶段断言运行时级四阶段屏障：按初始化逆序先全部 stop，再全部 wait，再全部
-    ///          finalize， 最后全部 cleanup，而不是单个插件 stop 后立刻回收；结尾的第二次 stop
-    ///          断言关闭幂等。
+    ///          IHostService。选择顺序故意把消费者排在提供者前面，断言解析器按依赖重排，平局时
+    ///          保持选择顺序。关闭阶段断言运行时级四阶段屏障：按初始化逆序先全部 stop，再全部
+    ///          wait，再全部 finalize，最后全部 cleanup，而不是单个插件 stop 后立刻回收；结尾的
+    ///          第二次 stop 断言关闭幂等。
     void test_graph_and_shutdown_order(const std::filesystem::path& root) {
         (void)test_directory(root, "graph");
         EventLog      log;
@@ -572,8 +571,7 @@ namespace {
 
     /// @brief activate 失败的回滚：两个插件都完成 apply 后，second.activate 返回错误。
     /// @details 已激活的 first 和 apply 过但 activate 失败的 second 都必须经过 stop/finalize
-    /// 释放资源，
-    ///          断言关闭顺序 second 先于 first（逆初始化顺序）。
+    ///          释放资源，断言关闭顺序 second 先于 first（逆初始化顺序）。
     void test_activate_failure(const std::filesystem::path& root) {
         (void)test_directory(root, "activate-failure");
         EventLog      log;
@@ -759,11 +757,9 @@ namespace {
 
     /// @brief 可选依赖的三种状态：缺失、存在、提供者版本低于 min_version。
     /// @details 三者都不得阻止 start；插件只能用 find() 观察能力，可选依赖缺失或过旧时返回
-    /// nullptr，
-    ///          不会像 require() 那样抛异常。第二段因为版本满足，可选依赖仍形成依赖边，provider 先
-    ///          apply。 第三段版本不满足时没有依赖边，optional 会先于 provider
-    ///          apply，所以它锁定的是 “start 不失败且 find
-    ///          为空”，并不单独区分版本检查与提供者尚未注册。
+    ///          nullptr，不会像 require() 那样抛异常。第二段因为版本满足，可选依赖仍形成依赖边，
+    ///          provider 先 apply。第三段版本不满足时没有依赖边，optional 会先于 provider apply，
+    ///          所以它锁定的是 “start 不失败且 find 为空”，并不单独区分版本检查与提供者尚未注册。
     void test_optional_dependency(const std::filesystem::path& root) {
         (void)test_directory(root, "optional-dependency");
         {
@@ -1076,12 +1072,10 @@ namespace {
     };
 
     /// @brief 回滚经过 finalize 的场景：recording_flow 先 activate，核心真正启动；随后
-    /// failing_source
-    /// @details activate 失败，运行时回滚。flow 的 finalize 动作调用
-    /// flow.stop()，所以核心会收到一次 stop。
-    ///          FakeSink 不产生真实会话；真实 MCAP 收尾由
-    ///          test_source_before_flow_and_finalize_submit 和 test_core_recording_without_plugins
-    ///          覆盖。
+    ///        failing_source activate 失败，运行时回滚。
+    /// @details flow 的 finalize 动作调用 flow.stop()，所以核心会收到一次 stop。FakeSink 不产生
+    ///          真实会话；真实 MCAP 收尾由 test_source_before_flow_and_finalize_submit 和
+    ///          test_core_recording_without_plugins 覆盖。
     void test_flow_activation_failure_after_start(const std::filesystem::path& root) {
         const auto    directory = test_directory(root, "flow-activation-failure");
         EventLog      log;
@@ -1101,8 +1095,7 @@ namespace {
         CHECK(status.detail.find("source activate boom") != std::string::npos);
         CHECK(sink->start_calls == 1);
         /// @details flow 先于失败插件启动，回滚必须走 finalize 停止核心；FakeSink 记录到一次 start
-        /// 和一次
-        ///          stop。 runtime.stop() 返回的是 start 时缓存的失败。
+        ///          和一次 stop。runtime.stop() 返回的是 start 时缓存的失败。
         CHECK(sink->stop_calls == 1);
         CHECK(flow->result().start == robot_mcap::FlowStartState::Started);
         CHECK(flow->result().stop.has_value());
@@ -1617,10 +1610,9 @@ namespace {
     }
 
     /// @brief 句柄释放与抛出回调：插件显式持有 RegistrationHandle（不经 scope.own），在 cleanup 里
-    /// reset；
-    /// @details stop 动作故意抛异常。断言 stop 错误被收集为 cleanup_errors（operation =
-    /// plugin_stop），
-    ///          后续 wait/finalize/cleanup 仍执行；cleanup 时服务仍注册可用，动作按逆注册顺序执行，
+    ///        reset；stop 动作故意抛异常。
+    /// @details 断言 stop 错误被收集为 cleanup_errors（operation = plugin_stop），后续
+    ///          wait/finalize/cleanup 仍执行；cleanup 时服务仍注册可用，动作按逆注册顺序执行，
     ///          所以先注册的 handle.reset 在 throwing.cleanup 之后运行，重复 reset
     ///          由句柄自身幂等处理。
     void test_throwing_stop_and_handle_release(const std::filesystem::path& root) {

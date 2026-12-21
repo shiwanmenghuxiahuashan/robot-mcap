@@ -37,8 +37,8 @@ namespace robot_mcap {
     struct PluginRuntime::Impl {
         /// @brief 一个被选中的插件及其装配状态。
         /// @details descriptor 是副本，Context 持有指向它的指针，Record 放在 unique_ptr 里
-        ///          因此地址稳定；scope 在 apply 前创建，applied 记录 apply 是否完成（关闭路径
-        ///          按 initialized_order 判断，不读它）。
+        ///          因此地址稳定；scope 在 apply 前创建，applied 在 apply 及提供校验通过后
+        ///          置位（关闭路径按 initialized_order 判断，不读它）。
         struct Record {
             std::string              requested_id;     ///< 宿主选择的插件 id。
             std::shared_ptr<IPlugin> plugin;           ///< 插件对象。
@@ -134,7 +134,8 @@ namespace robot_mcap {
         }
 
         try {
-            /// @note 创建阶段只做构造、describe() 和描述符校验；任何失败都回滚已创建的记录。
+            /// @note 创建阶段只做工厂调用、构造、describe()、id 一致性检查和描述符校验；任何
+            ///       失败都回滚已创建的记录。
             records.reserve(plugin_ids.size());
             for (const auto& id : plugin_ids) {
                 const auto factory = factories.find(id);
@@ -237,8 +238,8 @@ namespace robot_mcap {
                 );
             }
             /// @note 提供者声明的服务必须真的注册成功，依赖者才能开始 apply。只认 provider
-            ///       和 version 都匹配的注册：插件可能丢弃句柄或提供旧版本，依赖者不能看到
-            ///       半成品服务。
+            ///       和 version 都匹配的注册：插件可能丢弃句柄，或其他注册占用了同一服务键，
+            ///       依赖者不能看到半成品服务。
             for (const auto& provision : record->descriptor.provides) {
                 const auto lookup = registry->find(provision.service);
                 if (!lookup || lookup->provider != record->descriptor.id ||
@@ -258,7 +259,7 @@ namespace robot_mcap {
             /// @note 记录已成功 apply 的插件；后续 activate 失败时这份列表就是回滚范围。
             initialized.push_back(record.get());
         }
-        /// @note 保存解析顺序；stop() 和层叠销毁都逆序使用它。
+        /// @note 保存解析顺序；stop() 和销毁插件对象时都逆序使用它。
         initialized_order = initialized;
 
         /// @note 所有插件完成 apply 后才进入 activate，数据源只在此后开始生产。activate 失败时
@@ -321,8 +322,9 @@ namespace robot_mcap {
         RuntimeStopResult result;
         /// @note 四个阶段都逆序执行：先停止生产，再等待在途工作，然后完成写入，最后清理资源和
         ///       注册句柄。阶段不能合并：wait 必须在所有插件的 stop 之后，finalize
-        ///       （Recorder::stop 完成写入）必须在所有 wait 之后。逆序保证依赖者先关闭：A
-        ///       依赖 B 时 A 后初始化，先停 A 再停 B，A 的线程不会访问已经关闭的 B。
+        ///       （Recorder::stop 完成写入）必须在所有 wait 之后。逆序保证形成排序边的依赖
+        ///       者先关闭：A 依赖 B 且该依赖形成边时 A 后初始化，先停 A 再停 B，A 的线程不会
+        ///       访问已经关闭的 B。
         for (auto record = initialized.rbegin(); record != initialized.rend(); ++record) {
             append_cleanup(result, (*record)->scope->run_stop((*record)->descriptor.id));
         }
@@ -353,8 +355,8 @@ namespace robot_mcap {
                 append_cleanup(result, {unloaded});
             }
         }
-        /// @note 清空模块引用；插件删除器可能仍持有 NativeModule，最后一个引用释放时才执行
-        ///       其析构。此时表里只剩宿主服务，clear() 不影响插件模块。
+        /// @note 清空运行时持有的模块引用；工厂 lambda 仍捕获 NativeModule，最后一个引用释放
+        ///       时才执行其析构。此时表里只剩宿主服务，clear() 不影响插件模块。
         modules.clear();
         registry->clear();
         return result;
@@ -362,9 +364,9 @@ namespace robot_mcap {
 
     /// @brief 销毁全部插件对象。
     /// @details 按初始化顺序的逆序销毁插件。原生插件的删除器持有模块引用，因此
-    ///          NativeModule 对象会一直存活到最后一个插件对象销毁。先销毁进入过 apply 的
-    ///          插件，再处理构造或校验阶段失败、从未 apply 的记录：后者没有依赖关系，按创建
-    ///          逆序销毁即可。
+    ///          NativeModule 对象会一直存活到最后一个插件对象销毁。先销毁 initialized_order
+    ///          中的插件，再处理未进入 apply 循环的记录（创建或校验失败，或前序失败后跳过）：
+    ///          后者没有依赖关系，按创建逆序销毁即可。
     void PluginRuntime::Impl::destroy_all() {
         std::set<Record*> ordered(initialized_order.begin(), initialized_order.end());
         for (auto record = initialized_order.rbegin(); record != initialized_order.rend();
@@ -397,7 +399,7 @@ namespace robot_mcap {
         std::vector<Record*> initialized = initialized_order;
         if (initialized.empty() && !records.empty()) {
             /// @note 部分初始化失败时的兜底。正常路径总会设置 initialized_order；这里只收集
-            ///       已经有 Scope 的记录，避免碰未完成 apply 的对象。
+            ///       已经有 Scope 的记录，避免碰尚未进入 apply 循环的记录。
             initialized.reserve(records.size());
             for (const auto& record : records) {
                 if (record->scope) {

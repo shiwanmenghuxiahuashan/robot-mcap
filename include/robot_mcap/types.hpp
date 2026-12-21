@@ -95,7 +95,8 @@ namespace robot_mcap {
     /// @details data 只在调用返回前有效，submit_copy() 会立即复制；data 为空时 size 必须为 0。
     ///          sequence 优先保存数据源的原生序号，没有时填 0；不要用录制端生成的序号冒充
     ///          源端序号，缺失率结论只认可信的源端计数（见 session-v1 第 2 节）。
-    ///          publish_time_ns 缺失时 MCAP 写 log_time，是否需要旁路证据由通道策略决定。
+    ///          publish_time_ns 缺失时 MCAP 写 log_time；回填是否需要旁路证据由通道策略决定，
+    ///          携带 source_clock 时无论策略都会写入旁路行。
     struct MessageView {
         std::uint64_t                log_time_ns;      ///< 记录时间，Unix epoch 纳秒。
         std::optional<std::uint64_t> publish_time_ns;  ///< 可选真实源发布时间。

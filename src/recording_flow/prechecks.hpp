@@ -16,7 +16,7 @@
 /// @details 调用顺序：RecordingFlow 构造时注册内置检查，插件在 apply() 阶段追加检查，
 ///          activate() 阶段由 run_all() 运行全部检查并关闭注册表。关键不变量：注册表
 ///          一旦关闭就不再接受新增；运行期间检查对象由快照保活。本文件只依赖公共
-///          recording_flow 接口，不包含插件 SDK 类型。
+///          recording_flow 接口，不直接包含插件运行时头。
 namespace robot_mcap::detail {
 
     /// @brief 实例级预检注册表。

@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief SHA-256 增量摘要，供 io 的文件摘要与清单校验使用；只依赖标准库。
+/// @brief SHA-256 增量摘要，供 io 的文件摘要与清单中的 sha256 字段使用；只依赖标准库。
 /// @details 契约：update() 可在 finalize() 前调用任意次，size > 0 时 data 必须指向至少
 ///          size 字节；finalize() 只能调用一次，返回 64 个小写十六进制字符，调用后对象
 ///          不可再用。非线程安全：每个调用方持有自己的实例。
@@ -35,7 +35,7 @@ namespace robot_mcap::detail {
         void transform(const std::uint8_t* block);
 
         std::uint32_t state_[8];     ///< 8 个 32 位状态字。
-        std::uint64_t bit_length_;   ///< 已处理比特数。
+        std::uint64_t bit_length_;   ///< 累计输入的比特数（含缓冲中待处理字节）。
         std::uint8_t  buffer_[64];   ///< 未满一个块的待处理字节。
         std::size_t   buffer_size_;  ///< buffer_ 中有效字节数。
     };

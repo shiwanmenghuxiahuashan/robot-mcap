@@ -64,8 +64,9 @@ namespace robot_mcap {
         FileOptions file_options;
 
         /// @brief 会话产物的持久化模式。
-        /// @details Close 只关闭文件。Sync 额外同步数据、时间旁路、配置和清单临时
-        ///          文件，再同步目录；结果由 StopResult::durability_state 报告。
+        /// @details Close 只关闭文件。Sync 额外建目录时同步父目录，发布前同步数据、时间旁路、
+        ///          配置和清单临时文件，发布后同步会话目录与父目录；结果由
+        ///          StopResult::durability_state 报告。
         /// @warning Sync 同步失败会让停止整体失败，即使 MCAP 结构完整。
         DurabilityMode durability = DurabilityMode::Close;
 
@@ -75,13 +76,13 @@ namespace robot_mcap {
     };
 
     /// @brief 注册或提交失败的原因。
-    /// @details QueueFull、Stopped 和 WriterFailed 计入清单的 rejected 总数；
-    ///          InvalidArgument 是调用方错误，不计入源消息拒绝数。
+    /// @details 已启动录制器上的 QueueFull、Stopped 和 WriterFailed 计入清单的 rejected 总数；
+    ///          InvalidArgument 是调用方错误，从未启动时的 Stopped 也不计入源消息拒绝数。
     /// @note 停止收尾冻结计数器后，新的提交即使被拒绝也不再计数。
     enum class SubmitError {
         None,             ///< 没有错误。
         QueueFull,        ///< 队列载荷预算已满，或单条消息超过整个会话预算。
-        Stopped,          ///< 录制器已停止接收。
+        Stopped,          ///< 录制器尚未启动或已停止接收。
         WriterFailed,     ///< MCAP 数据卷写入失败，录制器拒绝新消息。
         InvalidArgument,  ///< 调用方参数错误，不计入 rejected。
     };
@@ -89,7 +90,7 @@ namespace robot_mcap {
     /// @brief 一次提交的结果。
     struct SubmitResult {
         SubmitError error = SubmitError::None;  ///< 失败原因；None 表示成功。
-        /// @brief 被拒绝时说明具体原因和会话路径；成功时为空。
+        /// @brief 被拒绝时说明具体原因和会话路径；成功时为空，未启动时会话路径为空。
         Status status;
 
         /// @brief 是否成功。
@@ -159,8 +160,8 @@ namespace robot_mcap {
         /// @param options 录制配置。
         explicit Recorder(RecorderOptions options);
 
-        /// @brief 析构时执行停止并 join 写线程。
-        /// @warning 可能阻塞到最长一次写入、载荷复制或同步完成。
+        /// @brief 若写线程已启动，析构执行停止并 join 写线程；从未启动时不做 I/O。
+        /// @warning 可能阻塞到队列排空、MCAP 收尾和磁盘同步完成。
         ~Recorder();
 
         /// @brief 录制器不可拷贝。
@@ -168,10 +169,10 @@ namespace robot_mcap {
         /// @brief 录制器不可拷贝赋值。
         Recorder& operator=(const Recorder&) = delete;
 
-        /// @brief 校验选项、独占创建会话目录、写出配置快照并打开 .partial 数据文件。
+        /// @brief 校验选项、独占创建会话目录、写出配置快照、打开 .partial 数据文件并启动写线程。
         /// @pre 同一实例只能调用一次。
-        /// @return 成功时返回空 Status。失败后录制器不可用，之后 stop() 返回
-        ///         StopReason::StartFailure。
+        /// @return 成功时返回空 Status。重复调用返回错误；首次 start() 失败后录制器不可用，
+        ///         之后 stop() 返回 StopReason::StartFailure。
         Status start();
 
         /// @brief 返回会话使用的绝对父目录。
@@ -182,9 +183,9 @@ namespace robot_mcap {
         /// @brief 注册一个通道。
         /// @param[in] spec 通道描述。topic 和 message_encoding 必须非空且是 UTF-8。
         /// @param[out] id 成功时写入非 0 的 ChannelId；相同描述复用同一 ID。
-        /// @return 成功时返回空 Status。topic 描述冲突只拒绝本次注册，会话继续；
-        ///         底层 I/O 失败会停止接收消息，已收到的内容仍尽力落盘，并在清单
-        ///         诊断里记录。
+        /// @return 成功时返回空 Status。描述不合法、topic 描述冲突或通道 ID 耗尽只拒绝本次
+        ///         注册，会话继续；底层 I/O 失败会置位失败 latch 并停止接收消息，之后提交
+        ///         返回 WriterFailed；已写入的内容仍尽力落盘，并在清单诊断里记录。
         Status register_channel(const ChannelSpec& spec, ChannelId& id);
 
         /// @brief 复制载荷后入队，返回前完成复制。
@@ -204,8 +205,8 @@ namespace robot_mcap {
         ///          这个 future 无需 stop 调用也会就绪。
         /// @note 从未 start() 时返回已就绪的错误结果（NotStarted），不消耗录制器；
         ///       start() 失败后返回缓存的 StartFailure。
-        /// @warning 析构会执行 stop 并 join 写线程，可能阻塞到最长一次写入、载荷复制
-        ///          或同步完成。
+        /// @warning 析构会执行 stop 并 join 写线程，可能阻塞到队列排空、MCAP 收尾或同步
+        ///          完成。
         /// @return 最终停止结果的共享 future。
         std::shared_future<StopResult> stop_async();
 

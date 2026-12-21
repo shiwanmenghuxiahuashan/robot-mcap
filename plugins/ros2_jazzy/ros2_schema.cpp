@@ -29,8 +29,9 @@ namespace robot_mcap::ros2 {
             "================================================================================\n";
 
         /// @brief 解析后的类型标识。
-        /// @details v1 实际只支持 msg：collect() 按 <kind>/<name>.msg 查找，srv/action 因此找
-        ///          不到定义，这里只保留解析校验。
+        /// @details collect() 按 <kind>/<name>.msg 查找，找不到时再查 <kind>/<name>.idl；
+        ///          安装目录里 srv 常是 <Name>.srv 加 <Name>_Request.msg/_Response.msg，
+        ///          action 常只有 <Name>.idl，parse_type 这里只做类型名形态校验。
         struct ParsedType {
             std::string package;  ///< 包名。
             std::string kind;     ///< msg、srv 或 action。

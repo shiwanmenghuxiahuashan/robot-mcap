@@ -20,10 +20,10 @@ namespace robot_mcap::detail {
         }
 
         /// @brief 服务提供者。
-        /// @details name 是诊断用服务名，provider 是宿主 "host" 或插件 id，version 用于最低
-        ///          版本比较。
+        /// @details name 是服务名（当前未读取），provider 是宿主 "host" 或插件 id，version
+        ///          用于最低版本比较。
         struct Provider {
-            std::string name;               ///< 诊断用服务名。
+            std::string name;               ///< 服务名，当前未读取。
             std::string provider;           ///< 宿主 "host" 或插件 id。
             int         version      = 0;   ///< 用于最低版本比较。
             int         plugin_index = -1;  ///< -1 表示宿主服务。
@@ -41,8 +41,8 @@ namespace robot_mcap::detail {
         order.clear();
 
         /// @note 每个服务只允许一个提供者。宿主服务也放在同一张表里，插件不能覆盖宿主，
-        ///       缺少宿主服务时也走统一的缺失依赖报错。先插入宿主，再按选择顺序插入插件；
-        ///       重复提供立即失败，并报出先占用该服务的 provider。
+        ///       缺少宿主服务时也走统一的缺失依赖报错。先插入宿主（宿主表内重复以先出现者
+        ///       为准），再按选择顺序插入插件；插件重复提供立即失败并报出先占用者的 provider。
         std::unordered_map<std::string, Provider> providers;
         for (const auto& service : host_services) {
             providers.emplace(

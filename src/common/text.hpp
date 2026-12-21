@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief UTF-8 校验，供 mcap 在写入 MCAP 字符串字段前调用。
+/// @brief UTF-8 校验，供 mcap 和 recorder 校验字符串字段使用。
 /// @details 只做 RFC 3629 的格式合法性检查：不规范化、不改写、不检查业务语义。
 
 #include <string_view>

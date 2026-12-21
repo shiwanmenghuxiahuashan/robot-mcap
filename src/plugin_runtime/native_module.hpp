@@ -45,8 +45,9 @@ namespace robot_mcap::detail {
             return *module_;
         }
         /// @brief 返回模块声明的 id。
-        /// @details load() 成功时返回模块声明的 id，否则返回空。视图指向模块内存，生命周期随
-        ///          unload() 结束。
+        /// @details load() 成功前返回空；load() 成功后返回模块声明的 id。视图指向模块内存，
+        ///          生命周期随 unload() 结束。
+        /// @pre load() 成功且尚未 unload()。
         /// @return 插件 id 视图。
         std::string_view plugin_id() const noexcept;
         /// @brief 返回构造时记录的路径。

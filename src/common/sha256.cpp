@@ -2,8 +2,8 @@
 
 /// @file
 /// @brief SHA-256 实现（FIPS 180-4）。
-/// @details io 的文件摘要和公共 sha256_hex 都走这里，清单里的 sha256 字段因此和实际文件
-///          内容使用同一套实现。实例只持有自己的状态，不共享任何全局数据。
+/// @details io 的文件摘要和清单的 schema 摘要都走这里，清单里的 sha256 字段因此和实际
+///          文件内容或原始字节使用同一套实现。实例只持有自己的状态，不共享任何可变全局状态。
 
 #include <algorithm>
 #include <cstring>
@@ -39,6 +39,7 @@ namespace robot_mcap::detail {
         };
 
         /// @brief 32 位循环右移。
+        /// @pre 1 <= shift <= 31。
         /// @param value 待移位值。
         /// @param shift 移位位数。
         /// @return 循环右移后的值。

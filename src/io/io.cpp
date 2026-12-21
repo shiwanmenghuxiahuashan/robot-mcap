@@ -2,9 +2,9 @@
 
 /// @file
 /// @brief 操作系统文件边界的唯一实现：OutputSink、FileSystem、write_file 和 sha256_hex。
-/// @details recorder 与 session 只通过 include/robot_mcap/io.hpp 使用这些能力；本文件是
-///          核心代码里唯一直接调用 POSIX 或 Win32 文件 API 的地方。线程模型：调用方串行化
-///          调用（见 io.hpp），实现不加锁。
+/// @details recorder 与 session 通过 include/robot_mcap/io.hpp 使用文件能力；session 的清单
+///          schema 摘要直接调用 common/sha256.hpp。本文件是核心代码里唯一直接调用 POSIX 或
+///          Win32 文件 API 的地方。线程模型：调用方串行化调用（见 io.hpp），实现不加锁。
 
 #include <cerrno>
 #include <cstdio>
@@ -121,7 +121,8 @@ namespace robot_mcap {
         };
 
         /// @brief 原生 FileSystem 实现。
-        /// @details 所有失败都以 std::system_error 抛出；Windows 分支用 CRT errno 或
+        /// @details 除 remove() 外，所有失败都以 std::system_error（或其子类
+        ///          std::filesystem_error）抛出；Windows 分支用 CRT errno 或
         ///          GetLastError，POSIX 分支统一用 errno。
         class NativeFileSystem final : public FileSystem {
            public:
@@ -273,13 +274,15 @@ namespace robot_mcap {
             }
 
             void create_directories(const std::filesystem::path& path) override {
-                /// @note 递归创建，已存在视为成功；其他错误抛 std::filesystem_error。
+                /// @note 递归创建，目录已存在视为成功；其他错误（例如同名文件）抛
+                ///       std::filesystem_error。
                 std::filesystem::create_directories(path);
             }
 
             bool create_directory_exclusive(const std::filesystem::path& path) override {
-                /// @note 只创建单层目录（父目录必须已存在），已存在返回 false 而不是抛异常；
-                ///       权限不足等其他错误仍然抛 std::filesystem_error，由调用方区分。
+                /// @note 只创建单层目录（父目录必须已存在），新建成功返回 true，目录已存在返回
+                ///       false 而不是抛异常；同名文件、权限不足等其他错误仍然抛
+                ///       std::filesystem_error，由调用方区分。
                 return std::filesystem::create_directory(path);
             }
         };
@@ -288,20 +291,21 @@ namespace robot_mcap {
 
     /// @brief 返回进程内共享的原生文件系统单例。
     /// @details 按需初始化。C++11 起函数内静态变量的初始化是线程安全的；测试通过
-    ///          FileOptions::file_system 注入替身，而不是替换这个实例。
+    ///          RecorderOptions::file_system（直接调用 McapFile::open 时为
+    ///          FileOptions::file_system）注入替身，而不是替换这个实例。
     /// @return 非空的 FileSystem。
     std::shared_ptr<FileSystem> native_file_system() {
         static const auto instance = std::make_shared<NativeFileSystem>();
         return instance;
     }
 
-    /// @brief 原子式写出一个文本文件：独占创建、写入、关闭。
-    /// @throws std::exception 任一步失败时抛出并清理半成品。
+    /// @brief 独占创建、写入并关闭一个文件。
+    /// @throws std::exception 创建、写入或关闭失败时抛出；写入或关闭失败会尽力删除半成品。
     void
     write_file(FileSystem& file_system, const std::filesystem::path& path, std::string_view bytes) {
-        /// @note 独占创建目标文件，写入全部字节并 close()。任一步失败都会 abandon()、尽力
-        ///       删除半成品，再把原异常抛给调用方；remove() 吞掉删除错误，所以失败后磁盘上
-        ///       仍可能留下文件。
+        /// @note 独占创建目标文件，写入全部字节并 close()。创建后任一步失败都会 abandon()、
+        ///       尽力删除半成品，再把原异常抛给调用方；remove() 吞掉删除错误，所以失败后
+        ///       磁盘上仍可能留下文件。
         auto sink = file_system.create_exclusive(path);
         try {
             if (!bytes.empty()) {

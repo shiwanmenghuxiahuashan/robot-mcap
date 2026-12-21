@@ -4,8 +4,9 @@
 /// @brief McapFile 的实现：把公共 McapFile 接口适配到上游 mcap::McapWriter。
 /// @details 封装边界：本文件负责字符串/通道校验、重复注册复用、发布时间策略和 Status
 ///          映射；MCAP 记录布局、分块、索引和 summary 由上游生成。写入顺序：open 立即写出
-///          magic 和 Header；register_channel 只登记，Schema/Channel 记录在首条消息写入时
-///          才落盘；write 缓冲到 chunk；finish 写 DataEnd、summary 和 footer。
+///          magic 和 Header；register_channel 只登记，数据段里的 Schema/Channel 记录在首条
+///          消息写入时才落盘，summary 在 finish 时重复全部已登记项；write 缓冲到 chunk；
+///          finish 写 DataEnd、summary 和 footer。
 
 #include <algorithm>
 #include <limits>
@@ -88,7 +89,8 @@ namespace robot_mcap {
         }
 
         /// @brief 校验 ChannelSpec::metadata 能否写入 MCAP Channel 记录。
-        /// @details 空 key 或非 UTF-8 的 key/value 会让 MCAP 写出损坏记录，在注册入口就拒绝。
+        /// @details MCAP 字符串必须是合法 UTF-8；空 key 虽能编码但按约定不接受，这些情况在
+        ///          注册入口就拒绝。
         /// @param metadata 待校验的键值对。
         /// @return 合法时为 true。
         bool valid_channel_metadata(const std::map<std::string, std::string>& metadata) {
@@ -102,7 +104,8 @@ namespace robot_mcap {
 
         /// @brief 校验一个 MCAP 字符串字段。
         /// @details MCAP 字符串字段带 uint32 长度前缀且必须是 UTF-8，因此非空、长度可表示、
-        ///          且通过 UTF-8 校验才能写入。topic 和 encoding 共用这条规则。
+        ///          且通过 UTF-8 校验才能写入。topic、message_encoding 和 Schema 的
+        ///          name/encoding 共用这条规则。
         /// @param value 待校验文本。
         /// @return 合法时为 true。
         bool valid_mcap_text(std::string_view value) {
@@ -145,7 +148,7 @@ namespace robot_mcap {
         }
 
         /// @brief 先中止 writer 再构造 Status。
-        /// @details 保证任何失败路径之后 is_open() 都为 false。
+        /// @details 凡是调用 fail() 的失败路径，之后 is_open() 都为 false。
         /// @param operation 操作名。
         /// @param detail 失败原因。
         /// @return Status 值。
@@ -208,7 +211,7 @@ namespace robot_mcap {
 
     /// @brief 注册通道并返回从 1 开始的 id。
     /// @details 相同 topic 和完全相同的描述会复用已有 id；描述冲突只拒绝本次注册，写入器保持
-    ///          打开。底层 I/O 失败会放弃文件，之后 is_open() 为 false。
+    ///          打开。底层异常会放弃文件，之后 is_open() 为 false。
     Status McapFile::register_channel(const ChannelSpec& spec, ChannelId& id) {
         if (!impl_->open) {
             return impl_->error("register_channel", "writer is not open");
@@ -249,7 +252,8 @@ namespace robot_mcap {
             return impl_->error("register_channel", "file has reached the channel ID limit");
         }
         try {
-            /// @note 先登记 Schema 再登记 Channel；上游把 Schema/Channel 记录推迟到首条消息写入时。
+            /// @note 先登记 Schema 再登记 Channel；上游把数据段里的 Schema/Channel 记录推迟到
+            ///       首条消息写入时，summary 在 finish 时重复全部已登记项。
             mcap::SchemaId schema_id = 0;
             if (spec.schema) {
                 mcap::Schema schema(spec.schema->name, spec.schema->encoding, spec.schema->data);
@@ -273,8 +277,8 @@ namespace robot_mcap {
     }
 
     /// @brief 写入一条消息。
-    /// @details 消息先进入 chunk 缓冲，只有 chunk 满或 finish() 时才真正写出；失败后整个
-    ///          writer 作废。
+    /// @details 消息先进入 chunk 缓冲，只有 chunk 满或 finish() 时才真正写出。前置校验失败
+    ///          只拒绝本次调用且不写消息；底层写入失败或异常才作废整个 writer。
     Status McapFile::write(ChannelId channel, MessageView message) {
         /// @note 只接受 register_channel 发放过的通道；channel == 0 是无效值。
         if (!impl_->open || channel == 0 || channel > impl_->channels.size()) {
@@ -304,7 +308,8 @@ namespace robot_mcap {
                 message.size,
                 message.size == 0 ? &empty_payload : message.data,
             });
-            /// @note 非 ok 表示写入已经失败（通常是底层 I/O）；整个 writer 作废，不再接受后续消息。
+            /// @note 非 ok 表示上游拒绝写入；整个 writer 作废，不再接受后续消息。底层 I/O 失败
+            ///       会抛异常，走下面的 catch。
             return result.ok() ? Status{} : impl_->fail("write", result.message);
         } catch (const std::exception& error) {
             return impl_->fail("write", error.what());
@@ -329,7 +334,7 @@ namespace robot_mcap {
     }
 
     /// @brief 返回 writer 是否仍打开。
-    /// @return 致命 I/O 失败后或 finish() 之后为 false。
+    /// @return open() 成功前、致命失败后或 finish() 之后为 false。
     bool McapFile::is_open() const noexcept {
         return impl_->open;
     }

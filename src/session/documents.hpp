@@ -32,7 +32,8 @@ namespace robot_mcap::detail {
     ///          返回以 '\n' 结尾的完整文本，调用方不再补换行。
 
     /// @brief 渲染 recording-config.json。
-    /// @details 固定字段和固定顺序，profile/compression 等为当前实际配置。
+    /// @details 固定字段和固定顺序；profile 恒为空、compression 恒为 none，与 McapFile
+    ///          当前单卷配置一致。
     /// @param snapshot 要渲染的配置快照。
     /// @return 以 '\n' 结尾的完整 JSON 文本。
     std::string render_config_json(const ConfigSnapshot& snapshot);

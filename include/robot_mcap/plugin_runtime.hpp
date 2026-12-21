@@ -30,7 +30,7 @@ namespace robot_mcap {
 
     /// @brief 服务标识由 typeid(T).name() 派生。
     /// @details 原生模块必须与宿主使用同一工具链、标准库和头文件，否则同一个类型可能得到不同
-    ///          的名字（见实施计划 Q16）。
+    ///          的名字。
     /// @tparam T 服务接口类型。
     /// @return 服务标识字符串。
     template <typename T>
@@ -125,9 +125,10 @@ namespace robot_mcap {
     };
 
     /// @brief 每个插件的资源作用域。
-    /// @details apply() 在这里登记 stop、wait、finalize 和 release 动作。关闭时四个阶段按
-    ///          初始化逆序在整个运行时上依次执行：先全部 stop（停止生产者），再全部 wait
-    ///          （等待在途工作），再全部 finalize（完成写入），最后全部 cleanup 和注册句柄。
+    /// @details apply() 在这里登记 stop、wait、finalize 和 cleanup 动作，并通过 own() 交出
+    ///          注册句柄。关闭时四个阶段按初始化逆序在整个运行时上依次执行：先全部 stop
+    ///          （停止生产者），再全部 wait（等待在途工作），再全部 finalize（完成写入），
+    ///          最后全部 cleanup 和注册句柄。
     ///          回调运行时不持有锁；异常被收集后其余动作照常执行。插件在 activate() 之前被
     ///          回滚时这些动作也必须安全：apply 阶段创建的线程应放进 stop/wait，而不是
     ///          finalize。
@@ -181,10 +182,10 @@ namespace robot_mcap {
     };
 
     /// @brief 装配期间的服务注册表视图。
-    /// @details 插件只能 require 描述符声明的服务，只能 provide 描述符声明的服务。服务身份是
-    ///          service_id<T>() 返回的字符串（typeid 名字），所以原生模块必须使用匹配的头文件
-    ///          和工具链。provide 时显式给出接口类型：context.provide<IBase>(ptr)，不要传派生
-    ///          指针。apply() 返回后不得继续持有 Context。
+    /// @details 插件只能 require/find 描述符声明的服务，只能 provide 描述符声明的服务。
+    ///          服务身份是 service_id<T>() 返回的字符串（typeid 名字），所以原生模块必须使用
+    ///          匹配的头文件和工具链。provide 时显式给出接口类型：context.provide<IBase>(ptr)，
+    ///          不要传派生指针。apply() 返回后不得继续持有 Context。
     class Context {
        public:
         Context(const Context&)            = delete;
@@ -278,8 +279,8 @@ namespace robot_mcap {
         /// @brief 启动插件。
         /// @details 启动分两阶段：先按依赖顺序让所有选中的插件 apply（每个提供者声明的服务在
         ///          任何依赖者 apply 之前校验），再按同一顺序 activate。一个插件的 activate 只在
-        ///          它要求的全部提供者激活成功后运行。数据源在这里注册通道并开始生产，录制流程
-        ///          在这里启动核心。失败时运行时回滚，绝不返回成功结果。
+        ///          与之形成依赖边的提供者激活成功后运行。数据源在这里注册通道并开始生产，录制
+        ///          流程在这里启动核心。失败时运行时回滚，绝不返回成功结果。
         /// @return 成功时为空 Status。
         virtual Status activate() {
             return {};
@@ -292,7 +293,7 @@ namespace robot_mcap {
 
     /// @brief 运行时状态。
     enum class RuntimeState {
-        Created,  ///< 只接受注册调用。
+        Created,  ///< 只接受注册调用和 start()。
         Running,  ///< 全部插件已激活。
         Stopped   ///< 终态。
     };
@@ -335,9 +336,10 @@ namespace robot_mcap {
     /// @details 一个录制实例对应一个运行时。非线程安全：宿主负责串行化 start()、stop() 以及
     ///          工厂和服务注册。插件可以拥有自己的线程。宿主服务和工厂必须在 start() 之前
     ///          注册。解析阶段在任何 apply() 之前拒绝缺少必需依赖、重复提供者、版本不匹配和
-    ///          循环依赖。运行时是一次性的：start() 失败或完成后进入终态，之后的 start() 返回
-    ///          错误；start() 之前调用 stop() 返回错误，但不消耗运行时。原生模块必须与宿主使用
-    ///          同一工具链、标准库和头文件；模块保持加载，直到它创建的所有对象销毁。
+    ///          循环依赖。运行时是一次性的：start() 失败或 stop() 完成后进入终态，之后的
+    ///          start() 返回错误；start() 之前调用 stop() 返回错误，但不消耗运行时。原生模块
+    ///          必须与宿主使用同一工具链、标准库和头文件；模块保持加载，直到它创建的所有
+    ///          对象销毁。
     class PluginRuntime {
        public:
         /// @brief 构造空的运行时。

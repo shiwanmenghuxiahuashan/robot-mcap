@@ -188,10 +188,9 @@ namespace {
         auto flow =
             std::make_shared<robot_mcap::RecordingFlow>(robot_mcap::StartContext{parent, 0});
 
-        /// @note 插件启动时会按名字来要服务，名字必须和插件里 require_service 写的字符串一致，
-        ///       运行时就是靠字符串查表的。
-        ///       插件从 config 读话题配置，往 diagnostics 写发现或订阅问题，
-        ///       你通过 stats 确认录制器到底收了多少条。
+        /// @note 插件启动时会按接口类型来要服务：运行时用 typeid(T).name() 生成服务键，
+        ///       字符串名字只用于诊断，类型不一致就匹配不上。插件从 config 读话题配置，
+        ///       往 diagnostics 写发现或订阅问题，你通过 stats 确认录制器到底收了多少条。
         ///       bind_host_service<IRos2SourceConfig> 的模板参数指定登记的接口类型。
         ///       shared_ptr<ConfigHolder> 能转成 shared_ptr<IRos2SourceConfig>，
         ///       两份指针仍共享同一个 ConfigHolder 的所有权。
@@ -227,7 +226,7 @@ namespace {
         ///       start() 的花括号构造一份临时 vector<string>，指定本次启用哪些插件。
         check(runtime.start({"ros2_source", "recording_flow"}));
 
-        /// @note 预检只确认话题存在。订阅和发布者真正在 DDS 里配上还要一点时间，
+        /// @note 预检确认话题存在且类型不冲突。订阅和发布者真正在 DDS 里配上还要一点时间，
         ///       所以发第一条消息之前，先等发布者看到订阅匹配。
         ///       [&] 是默认按引用捕获，这个 lambda 实际只用到 publisher。
         ///       把 lambda 先存成局部变量再传进去也一样：
