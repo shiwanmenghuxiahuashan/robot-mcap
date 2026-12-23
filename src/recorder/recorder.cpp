@@ -34,72 +34,74 @@ namespace robot_mcap {
     /// @return 成功时返回空 Status。失败时返回 Status，并尽力删除本次创建的会话目录，
     ///         之后不能重新启动。
     Status Recorder::Impl::start() {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(this->mutex);
         /// @note 一个 Recorder 对应一个会话：重复启动（包括失败后的重试）直接拒绝。
-        if (start_attempted) {
-            return {"start", session_directory, "start has already been attempted"};
+        if (this->start_attempted) {
+            return {"start", this->session_directory, "start has already been attempted"};
         }
-        start_attempted = true;
+        this->start_attempted = true;
 
         /// @note 会话 ID 同时是目录名；先校验，避免非法字符进入路径。
-        if (!detail::valid_session_id(options.session_id)) {
-            start_error = {
+        if (!detail::valid_session_id(this->options.session_id)) {
+            this->start_error = {
                 "start",
                 {},
                 "session_id must be 1-64 ASCII letters, digits, '_' or '-' and start with a letter "
                 "or "
                 "digit"
             };
-            return start_error;
+            return this->start_error;
         }
         /// @note 空父目录经 absolute() 会落到进程当前目录，要求调用方显式指定。
-        if (options.parent_directory.empty()) {
-            start_error = {"start", {}, "parent directory is required"};
-            return start_error;
+        if (this->options.parent_directory.empty()) {
+            this->start_error = {"start", {}, "parent directory is required"};
+            return this->start_error;
         }
         /// @note 原生路径里嵌入 NUL 会让系统调用静默截断路径，在拼目录前拒绝。
-        if (options.parent_directory.native().find(std::filesystem::path::value_type{}) !=
+        if (this->options.parent_directory.native().find(std::filesystem::path::value_type{}) !=
             std::filesystem::path::string_type::npos) {
-            start_error = {
+            this->start_error = {
                 "start",
-                options.parent_directory,
+                this->options.parent_directory,
                 "parent directory contains an embedded NUL"
             };
-            return start_error;
+            return this->start_error;
         }
         /// @note 零预算会让任何非空消息都判 QueueFull；配置错误在启动时暴露。
-        if (options.queue_byte_limit == 0) {
-            start_error = {"start", {}, "queue byte limit must be positive"};
-            return start_error;
+        if (this->options.queue_byte_limit == 0) {
+            this->start_error = {"start", {}, "queue byte limit must be positive"};
+            return this->start_error;
         }
         /// @details 契约要求开启分块（session-v1 §2），McapFile::open 也会拒绝 0。
         ///          这里先失败，避免已经创建会话目录后才在打开 writer 时出错。
-        if (options.file_options.chunk_size_bytes == 0) {
-            start_error = {"start", {}, "chunk size must be positive"};
-            return start_error;
+        if (this->options.file_options.chunk_size_bytes == 0) {
+            this->start_error = {"start", {}, "chunk size must be positive"};
+            return this->start_error;
         }
 
         try {
             /// @details 用绝对路径：清单、诊断和 Status 里记录的路径不受进程 chdir 影响。
             ///          create() 以独占方式建目录，已存在即失败，因此不会覆盖旧会话。
-            file_system = options.file_system ? options.file_system : native_file_system();
-            session_directory =
-                std::filesystem::absolute(options.parent_directory) / options.session_id;
-            artifacts = std::make_shared<detail::SessionArtifacts>(
-                file_system,
-                session_directory,
-                options.session_id,
-                options.file_options,
-                options.queue_byte_limit,
-                options.durability,
+            this->file_system =
+                this->options.file_system ? this->options.file_system : native_file_system();
+            this->session_directory = std::filesystem::absolute(this->options.parent_directory) /
+                                      this->options.session_id;
+            this->artifacts         = std::make_shared<detail::SessionArtifacts>(
+                this->file_system,
+                this->session_directory,
+                this->options.session_id,
+                this->options.file_options,
+                this->options.queue_byte_limit,
+                this->options.durability,
                 std::string(detail::mcap_writer_version())
             );
-            artifacts->create();
+            this->artifacts->create();
 
-            FileOptions file_options = options.file_options;
-            file_options.file_system = file_system;
-            writer                   = std::make_unique<McapFile>();
-            const auto opened        = writer->open(artifacts->data_partial_path(), file_options);
+            FileOptions file_options = this->options.file_options;
+            file_options.file_system = this->file_system;
+            this->writer             = std::make_unique<McapFile>();
+            const auto opened =
+                this->writer->open(this->artifacts->data_partial_path(), file_options);
             if (!opened.ok()) {
                 /// @note 打开失败转成异常，与目录创建、线程创建失败共用下面的清理路径。
                 throw std::runtime_error(opened.operation + ": " + opened.detail);
@@ -107,24 +109,24 @@ namespace robot_mcap {
 
             /// @details 先建立停止结果通道并发布 Running，再创建线程；期间一直持锁，所以写线程
             ///          第一次取锁时看到完整状态，start() 返回后 submit 立刻可以入队。
-            promise = std::promise<StopResult>();
-            future  = promise.get_future().share();
-            state   = State::Running;
-            started = true;
-            thread  = std::thread([this] { run(); });
+            this->promise = std::promise<StopResult>();
+            this->future  = this->promise.get_future().share();
+            this->state   = State::Running;
+            this->started = true;
+            this->thread  = std::thread([this] { this->run(); });
             return {};
         } catch (const std::exception& error) {
             /// @details 启动失败：释放 writer（关闭已打开的文件），尽力删除本次创建的文件和
             ///          目录，再发布 Stopped。started 保持 false，stop_async 返回 start_error。
-            start_error = {"start", session_directory, error.what()};
-            state       = State::Stopped;
-            started     = false;
-            writer.reset();
-            if (artifacts) {
-                artifacts->cleanup_after_failed_start();
+            this->start_error = {"start", this->session_directory, error.what()};
+            this->state       = State::Stopped;
+            this->started     = false;
+            this->writer.reset();
+            if (this->artifacts) {
+                this->artifacts->cleanup_after_failed_start();
             }
-            artifacts.reset();
-            return start_error;
+            this->artifacts.reset();
+            return this->start_error;
         }
     }
 
@@ -136,40 +138,44 @@ namespace robot_mcap {
     Status Recorder::Impl::register_channel(const ChannelSpec& spec, ChannelId& id) {
         /// @note 失败时输出参数保持 0；成功时 McapFile 返回从 1 开始的通道号。
         id = 0;
-        std::lock_guard writer_lock(writer_mutex);
-        std::lock_guard state_lock(mutex);
+        std::lock_guard writer_lock(this->writer_mutex);
+        std::lock_guard state_lock(this->mutex);
         /// @note Stopping/Stopped 后 writer 可能已关闭，不再接受新通道。
-        if (state != State::Running) {
-            return {"register_channel", session_directory, "recorder is not accepting channels"};
+        if (this->state != State::Running) {
+            return {
+                "register_channel",
+                this->session_directory,
+                "recorder is not accepting channels"
+            };
         }
         /// @note 公共 API 层面的形状校验；McapFile 内部还会按 MCAP 文本约束复核一次。
         if (!detail::valid_channel_spec(spec)) {
             return {
                 "register_channel",
-                session_directory,
+                this->session_directory,
                 "invalid topic, encoding, schema or metadata"
             };
         }
-        const Status status = writer->register_channel(spec, id);
+        const Status status = this->writer->register_channel(spec, id);
         if (!status.ok()) {
             id = 0;
-            if (!writer->is_open()) {
+            if (!this->writer->is_open()) {
                 /// @details 致命错误：McapFile 已关闭，会话无法继续。这里内联置位而不是调用
                 ///          record_failure()，因为本线程已持有 mutex，而那个函数会再次加锁。
-                writer_failed  = true;
-                failed         = true;
-                stop_requested = true;
-                state          = State::Stopping;
-                if (primary_error.ok()) {
-                    primary_error = status;
+                this->writer_failed  = true;
+                this->failed         = true;
+                this->stop_requested = true;
+                this->state          = State::Stopping;
+                if (this->primary_error.ok()) {
+                    this->primary_error = status;
                 }
                 detail::Diagnostic diagnostic;
                 diagnostic.code   = "writer_io_error";
                 diagnostic.topic  = spec.topic;
                 diagnostic.detail = status.detail;
                 diagnostic.action = "retain_partial_and_reject_new_messages";
-                diagnostics.push_back(std::move(diagnostic));
-                condition.notify_all();
+                this->diagnostics.push_back(std::move(diagnostic));
+                this->condition.notify_all();
             } else {
                 /// @details 描述冲突（同 topic 不同编码/Schema/策略）或通道 ID 耗尽只拒绝本次
                 ///          注册，会话仍可录制其他通道；只记录诊断，不置失败 latch。
@@ -179,11 +185,11 @@ namespace robot_mcap {
                 diagnostic.topic    = spec.topic;
                 diagnostic.detail   = status.detail;
                 diagnostic.action   = "reject_channel_registration";
-                diagnostics.push_back(std::move(diagnostic));
+                this->diagnostics.push_back(std::move(diagnostic));
             }
             return status;
         }
-        channels.emplace(id, spec);
+        this->channels.emplace(id, spec);
         return {};
     }
 
@@ -200,38 +206,45 @@ namespace robot_mcap {
         const std::optional<SourceClock>&   source_clock,
         PublishTimePolicy&                  policy
     ) {
-        if (state != State::Running) {
+        if (this->state != State::Running) {
             /// @details 从未成功启动是调用方错误，不计数；已启动但已停止/正在停止的提交是
             ///          源端消息被拒，计入 rejected，除非统计快照已经冻结。
-            if (!started) {
+            if (!this->started) {
                 return {
                     SubmitError::Stopped,
-                    {"submit", session_directory, "recorder is not started"}
+                    {"submit", this->session_directory, "recorder is not started"}
                 };
             }
-            if (!counters_frozen) {
-                ++statistics.rejected;
+            if (!this->counters_frozen) {
+                ++this->statistics.rejected;
             }
             /// @note WriterFailed 优先于普通 Stopped，让调用方知道是会话级失败。
-            if (writer_failed) {
+            if (this->writer_failed) {
                 return {
                     SubmitError::WriterFailed,
-                    {"submit", session_directory, "writer failed; recorder rejects new messages"}
+                    {"submit",
+                     this->session_directory,
+                     "writer failed; recorder rejects new messages"}
                 };
             }
-            return {SubmitError::Stopped, {"submit", session_directory, "recorder is stopped"}};
+            return {
+                SubmitError::Stopped,
+                {"submit", this->session_directory, "recorder is stopped"}
+            };
         }
-        const auto existing = channels.find(channel);
-        if (existing == channels.end()) {
+        const auto existing = this->channels.find(channel);
+        if (existing == this->channels.end()) {
             return {
                 SubmitError::InvalidArgument,
-                {"submit", session_directory, "channel is not registered"}
+                {"submit", this->session_directory, "channel is not registered"}
             };
         }
         if (!payload_pointer_ok) {
             return {
                 SubmitError::InvalidArgument,
-                {"submit", session_directory, "payload pointer is required for nonempty messages"}
+                {"submit",
+                 this->session_directory,
+                 "payload pointer is required for nonempty messages"}
             };
         }
         /// @details 策略在注册时固定：SourceRequired 必须有真实发布时间；LogTimeOnly 必须没有，
@@ -241,22 +254,25 @@ namespace robot_mcap {
             (policy == PublishTimePolicy::LogTimeOnly && publish_time_ns)) {
             return {
                 SubmitError::InvalidArgument,
-                {"submit", session_directory, "publish time does not match the channel policy"}
+                {"submit",
+                 this->session_directory,
+                 "publish time does not match the channel policy"}
             };
         }
         if (source_clock && !detail::valid_source_clock(*source_clock)) {
             return {
                 SubmitError::InvalidArgument,
-                {"submit", session_directory, "invalid source clock description"}
+                {"submit", this->session_directory, "invalid source clock description"}
             };
         }
         /// @details 检查与入队在同一把锁内，queue_bytes 不会被其他提交线程插队。单条消息
         ///          大于总预算时永远无法入队，与队列已满同样处理。
-        if (size > options.queue_byte_limit || queue_bytes > options.queue_byte_limit - size) {
-            ++statistics.rejected;
+        if (size > this->options.queue_byte_limit ||
+            this->queue_bytes > this->options.queue_byte_limit - size) {
+            ++this->statistics.rejected;
             return {
                 SubmitError::QueueFull,
-                {"submit", session_directory, "queue byte limit exceeded"}
+                {"submit", this->session_directory, "queue byte limit exceeded"}
             };
         }
         return {};
@@ -266,10 +282,10 @@ namespace robot_mcap {
     /// @details 持锁完成校验、拷贝、入队和计数。Item 里的 policy 是通道策略的快照，
     ///          写线程因此不必再查 channels 表。
     SubmitResult Recorder::Impl::submit_copy(ChannelId channel, const MessageView& message) {
-        std::lock_guard   lock(mutex);
+        std::lock_guard   lock(this->mutex);
         PublishTimePolicy policy             = PublishTimePolicy::LogTimeOnly;
         const bool        payload_pointer_ok = message.data != nullptr || message.size == 0;
-        auto              result             = check_submission(
+        auto              result             = this->check_submission(
             channel,
             message.size,
             payload_pointer_ok,
@@ -294,10 +310,10 @@ namespace robot_mcap {
         /// @details 载荷拷贝和入队都发生在记账之前：分配失败时异常沿调用栈返回，accepted 和
         ///          queue_bytes 都没有变化，统计不会虚高。
         const auto payload_bytes = static_cast<std::uint64_t>(item.data.size());
-        queue.push_back(std::move(item));
-        queue_bytes += payload_bytes;
-        ++statistics.accepted;
-        condition.notify_one();
+        this->queue.push_back(std::move(item));
+        this->queue_bytes += payload_bytes;
+        ++this->statistics.accepted;
+        this->condition.notify_one();
         return {};
     }
 
@@ -305,9 +321,9 @@ namespace robot_mcap {
     /// @details 与 submit_copy 相同的校验；区别是成功入队时移动载荷，所有权随之转移。
     ///          拒绝和入队失败都不动 message，调用方可以重试，这是公开头的承诺。
     SubmitResult Recorder::Impl::submit_owned(ChannelId channel, OwnedMessage&& message) {
-        std::lock_guard   lock(mutex);
+        std::lock_guard   lock(this->mutex);
         PublishTimePolicy policy = PublishTimePolicy::LogTimeOnly;
-        auto              result = check_submission(
+        auto              result = this->check_submission(
             channel,
             message.data.size(),
             true,
@@ -322,8 +338,8 @@ namespace robot_mcap {
 
         /// @details 先为队列预留槽位，再移动载荷。emplace_back 可能分配失败抛异常，此时尚未
         ///          碰过 message；其后的字段赋值都是 noexcept 移动，不会再失败。
-        queue.emplace_back();
-        Item& item           = queue.back();
+        this->queue.emplace_back();
+        Item& item           = this->queue.back();
         item.channel         = channel;
         item.log_time_ns     = message.log_time_ns;
         item.publish_time_ns = message.publish_time_ns;
@@ -331,9 +347,9 @@ namespace robot_mcap {
         item.source_clock    = std::move(message.source_clock);
         item.policy          = policy;
         item.data            = std::move(message.data);
-        queue_bytes += item.data.size();
-        ++statistics.accepted;
-        condition.notify_one();
+        this->queue_bytes += item.data.size();
+        ++this->statistics.accepted;
+        this->condition.notify_one();
         return {};
     }
     /// @brief 请求停止并返回共享的停止结果。
@@ -341,30 +357,30 @@ namespace robot_mcap {
     ///          NotStarted，启动失败为 StartFailure，且不修改 recorder。已启动时首次调用
     ///          把 Running 转为 Stopping 并广播；后续调用只返回同一个共享 future。
     std::shared_future<StopResult> Recorder::Impl::stop_async() {
-        std::lock_guard lock(mutex);
-        if (!started) {
+        std::lock_guard lock(this->mutex);
+        if (!this->started) {
             StopResult result;
-            if (start_error.ok()) {
+            if (this->start_error.ok()) {
                 result.reason = StopReason::NotStarted;
-                result.error  = {"stop", session_directory, "recorder has not been started"};
+                result.error  = {"stop", this->session_directory, "recorder has not been started"};
             } else {
                 result.reason = StopReason::StartFailure;
-                result.error  = start_error;
+                result.error  = this->start_error;
             }
             return ready_future(std::move(result));
         }
-        if (state == State::Running) {
-            state          = State::Stopping;
-            stop_requested = true;
-            condition.notify_all();
+        if (this->state == State::Running) {
+            this->state          = State::Stopping;
+            this->stop_requested = true;
+            this->condition.notify_all();
         }
-        return future;
+        return this->future;
     }
 
     /// @brief 在调用线程阻塞到 finalize 完成。
     /// @warning 不要在可能被写线程等待的回调里调用，否则会互相等待。
     StopResult Recorder::Impl::stop() {
-        return stop_async().get();
+        return this->stop_async().get();
     }
 
     Recorder::Recorder(RecorderOptions options)
@@ -377,40 +393,41 @@ namespace robot_mcap {
     Recorder::~Recorder() = default;
 
     Status Recorder::start() {
-        return impl_->start();
+        return this->impl_->start();
     }
 
     /// @brief 返回会话使用的绝对父目录。
     /// @details start() 之前返回解析后的选项父目录，之后返回实际会话目录的父目录。
     ///          持锁是为了避开 start() 对 session_directory 的写入。
     std::filesystem::path Recorder::parent_directory() const {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->session_directory.empty()) {
-            return impl_->session_directory.parent_path();
+        std::lock_guard lock(this->impl_->mutex);
+        if (!this->impl_->session_directory.empty()) {
+            return this->impl_->session_directory.parent_path();
         }
         std::error_code error;
-        const auto absolute = std::filesystem::absolute(impl_->options.parent_directory, error);
-        return error ? impl_->options.parent_directory : absolute;
+        const auto      absolute =
+            std::filesystem::absolute(this->impl_->options.parent_directory, error);
+        return error ? this->impl_->options.parent_directory : absolute;
     }
 
     Status Recorder::register_channel(const ChannelSpec& spec, ChannelId& id) {
-        return impl_->register_channel(spec, id);
+        return this->impl_->register_channel(spec, id);
     }
 
     SubmitResult Recorder::submit_copy(ChannelId channel, MessageView message) {
-        return impl_->submit_copy(channel, message);
+        return this->impl_->submit_copy(channel, message);
     }
 
     SubmitResult Recorder::submit_owned(ChannelId channel, OwnedMessage&& message) {
-        return impl_->submit_owned(channel, std::move(message));
+        return this->impl_->submit_owned(channel, std::move(message));
     }
 
     std::shared_future<StopResult> Recorder::stop_async() {
-        return impl_->stop_async();
+        return this->impl_->stop_async();
     }
 
     StopResult Recorder::stop() {
-        return impl_->stop();
+        return this->impl_->stop();
     }
 
 }  // namespace robot_mcap
